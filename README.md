@@ -1,0 +1,312 @@
+# pi-smart-compaction
+
+Better compaction for the [pi](https://github.com/earendil-works/pi) coding agent: summaries that fit, context notes, a `compact_context` tool, a summary from the prompt cache, and old reasoning removed from Anthropic requests.
+
+## Quick start
+
+```
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.0
+/reload
+/smart-compaction
+```
+
+Run the first line in a shell. Then, in pi, run `/reload` (or start a new session), and run `/smart-compaction`. The status shows the parts that are on for the current model.
+
+All parts except the threshold are on after the install. The package does not change your `settings.json` until you run `/smart-compaction apply`. See [The 60% threshold (opt-in)](#the-60-threshold-opt-in).
+
+## What it does
+
+| Part | What it does | Models |
+|---|---|---|
+| Summary instructions | Give each compaction summary a word limit (7,600 words or fewer), the pi headings, and the open promises. A summary that hits the output cap gets one more try at a low thinking level. | All models. Branch summaries (`/tree`) get the instructions and the word limit too. |
+| Context notes | Tell the model the size of the context at 15%, 25%, and 40% of the window. A note is a hidden message. | Models with a known window. A note must be at least 90,000 tokens and below the threshold, so a small window gets no notes. |
+| `compact_context` tool | Let the model compact at a natural break, for example at the end of a task, before pi compacts at its threshold. | Models with a known window, when automatic compaction is on. |
+| Cached summary | Write the summary of `compact_context` from the prompt cache. A cache read costs much less than new input (5% of the input price for Claude Opus 5.5). | Anthropic models with a cache price (`anthropic-messages` API). Other models use the pi summary. |
+| Reasoning removal | Remove the thinking blocks of earlier answers from each request, and keep the cache. | Anthropic models with adaptive thinking (`anthropic-messages` API). |
+
+## The 60% threshold (opt-in)
+
+pi compacts when the context is near the full window. For a 1,000,000-token window, pi compacts at 983,617 tokens. The package policy compacts earlier: at 60% of the window, but at 192,000 tokens or more, and never above 75%. For a 1,000,000-token window, compaction starts at 600,000 tokens.
+
+The threshold is the only part that changes a file. Run:
+
+```
+/smart-compaction apply
+```
+
+1. The command computes the policy values (`reserveTokens` and `keepRecentTokens`) for each model of the pi model list.
+2. It shows a dialog with the threshold of the current model before and after, the counts of new, changed, and removed values, and the first 20 values that change. The full list goes to `<agent dir>/backups/settings.json.smart-compaction-changes-<time>.txt`.
+3. If you select Yes, it writes `settings.json` with a backup (`<agent dir>/backups/settings.json.<time>.smart-compaction`), and records the change in `<agent dir>/smart-compaction-state.json`. Then the session reloads.
+
+Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`), so a write of pi at the same time cannot get lost.
+
+In print mode (`pi -p`), there is no dialog. The command prints the changes and stops. Run `/smart-compaction apply --yes` to write them.
+
+The `<agent dir>` is `~/.pi/agent`, or the folder of `PI_CODING_AGENT_DIR`. If you use more than one agent folder, run `apply` in each.
+
+A model that you add later has no policy values. The status then tells you to run `apply` again.
+
+To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps. It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
+
+## What you'll see
+
+The status after the install, for a model with a 1,000,000-token window (`/smart-compaction`):
+
+<!-- sample: status -->
+```
+smart-compaction 0.1.0: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
+```
+
+`/smart-compaction details` shows the full status: the switches and their sources, the opt-in, the note values, the tool minimum, and the counts of this session.
+
+A context note at 250,000 tokens, after `apply` (the model sees this text; the UI shows it as an info message):
+
+<!-- sample: note -->
+```
+Context note: the context has 250,000 tokens, 25% of the window. pi compacts automatically at 600,000 tokens. At the next natural break, decide whether to call compact_context. A natural break is the end of a task or of a step.
+```
+
+A `compact_context` call of the model, and the tool result:
+
+<!-- sample: tool -->
+```
+{"name": "compact_context", "arguments": {"keep": "Task: add the retry to src/client.ts. Done: the tests in tests/client.test.ts. Next: update the README. Open promise: run the full test suite before the commit."}}
+
+The compaction runs after this step. Then continue the task with the summary and the recent messages.
+```
+
+The result line after a compaction that the package wrote:
+
+<!-- sample: result -->
+```
+smart-compaction: 612,000 → ~41,000 tokens, cached summary, $0.06, 99% from cache
+```
+
+The table of `pi-compaction-measure` (here for the two test sessions of the repo):
+
+<!-- sample: measure -->
+```
+Sessions: 2 files in the given paths. Compactions: 3.
+
+Group                                  Count  Sessions  Median words  Mean tokens before  Mean reduction  Re-reads per 100  No re-reads  Mean summary cost
+pi summary (no package)                    1         1             3             640,000               -              0.00         100%              $0.30
+package summary, compact_context, ste      1         1            10             200,000           20.00              5.00           0%              $0.12
+cached summary, plain                      1         1            32               1,340            2.98              0.00         100%              $0.06
+
+Re-reads per 100: read calls of a file that a compaction removed from the context, in the 40 requests after it, for each 100 of those requests.
+```
+
+## Switches
+
+Each part has a switch. Set a switch with an environment variable or in the file `<agent dir>/smart-compaction.json`. The variable has priority over the file, and the file has priority over the default.
+
+| Switch | Variable | Values (default first) | Effect of the other value |
+|---|---|---|---|
+| `summary` | `PI_SMART_COMPACTION_SUMMARY` | `on`, `off` | `off`: no summary instructions and no cached summary. pi writes its default summaries. |
+| `style` | `PI_SMART_COMPACTION_STYLE` | `plain`, `ste` | `ste`: the summary instructions ask for ASD-STE100 Simplified Technical English. |
+| `trigger` | `PI_SMART_COMPACTION_TRIGGER` | `on`, `off` | `off`: no context notes and no `compact_context` tool. |
+| `reasoning` | `PI_SMART_COMPACTION_REASONING` | `remove`, `keep` | `keep`: requests keep all reasoning blocks. |
+| `cachedSummary` | `PI_SMART_COMPACTION_CACHED_SUMMARY` | `on`, `off` | `off`: `compact_context` uses only the pi summary. |
+
+An unknown value gives one warning (`SC_SWITCH_VALUE`), and the next source applies. Run `/reload` after a change of the file. `/smart-compaction details` shows the value and the source of each switch.
+
+The file can also change the policy keys of `config.json`. Example:
+
+```json
+{
+  "style": "ste",
+  "ceilingPercent": 50,
+  "notePercents": [20, 35]
+}
+```
+
+| Policy key | Default | Purpose |
+|---|---|---|
+| `limit` | 192000 | The lowest threshold, in tokens, when the window permits it. It is also the largest base of the summary word limit. At least 50,000. |
+| `responseReserve` | 32768 | The tokens that stay free for one long answer. |
+| `smallWindow` | 131072 | Below this window size, the reserve is a fraction of the window. |
+| `smallWindowReserveFraction` | 0.25 | The reserve fraction for a small window. |
+| `keepRecent` | 40000 | The recent tokens that a compaction keeps as they are. |
+| `keepRecentMaxFraction` | 0.25 | The largest fraction of the threshold that a compaction keeps as it is. |
+| `ceilingPercent` | 60 | The threshold, in percent of the window. |
+| `maxPercent` | 75 | No threshold goes above this percent of the window. |
+| `notePercents` | [15, 25, 40] | The context notes, in percent of the window. |
+| `noteFloor` | 90000 | No context note goes below this value, in tokens. |
+| `noteGrowthFactor` | 1.5 | After a compaction, a note counts only if it is at least this factor times the first size. |
+
+A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package value applies. After a change of a policy key, run `/smart-compaction apply` again.
+
+## How it works
+
+**Threshold.** For a window `W`: `reserve = W >= smallWindow ? responseReserve : floor(W * smallWindowReserveFraction)`. The threshold is `T = min(W - reserve, floor(W * maxPercent / 100), max(floor(W * ceilingPercent / 100), limit))`. `apply` writes `reserveTokens = W - T + 1` and `keepRecentTokens = min(keepRecent, floor(T * keepRecentMaxFraction))`, so pi compacts when the context reaches `T`.
+
+| Window | Threshold | Word limit | Context notes |
+|---|---|---|---|
+| 1,000,000 | 600,000 | 7,600 | 150,000, 250,000, 400,000 |
+| 400,000 | 240,000 | 7,600 | 100,000, 160,000 |
+| 200,000 | 150,000 | 6,000 | none |
+| 128,000 | 96,000 | 3,800 | none |
+
+**Summary.** At each compaction, pi gives the earlier summary to the model, and the model writes a new summary. Without a limit, the summary grows at each compaction. A large summary fills the context, and it can need more output tokens than the model can give. Then the summary fails. The package sets a word limit of 4% of `min(T, limit)`, rounded down to a multiple of 100. It caps the thinking level of the summary at `medium`. If the summary hits the output cap, the package tries one time more at the lowest thinking level. If that also fails, pi writes its default summary. The package also gives the summary the file lists of earlier compactions, so they do not get lost.
+
+**Context notes.** At the end of each step, the package reads the context size from pi. When the size goes up past a note value, the model gets a hidden note with the size and the threshold. The first note says "do not compact only because of this note"; the last note says "call compact_context at the next natural break". The first size after a start, a compaction, or a move in the session tree sets a new base and sends no note. After a compaction, a note counts only if it is at least `noteGrowthFactor` times the first size, because a compaction at a small size removes little.
+
+**compact_context.** The model calls the tool with `keep`: what the summary must keep. The tool plans a compaction and returns at once. The compaction runs at the end of the step, and the task continues with the summary and the recent messages. The tool refuses when the context is below its minimum (the lowest note value, or 50% of the threshold), and in the other cases of [Errors](#errors) with the `SC_TOOL_` codes. The tool loads one function of pi that is not a public API (`prepareCompaction`). See [Compatibility](#compatibility).
+
+**Cached summary.** The pi summary request has its own system prompt and sends the conversation as one text, so it reads nothing from the prompt cache. For `compact_context`, the package sends the last agent request again, with the tool step and one summary instruction at the end. The start of that request is in the cache. Before the request goes out, a prefix check compares it with the recorded request. The reply must stop normally, have text, and call no tool. If a check or the request fails, pi writes the summary. If a reply reads less than 50% of its input from the cache, the cached summary turns off for the rest of the session (`SC_CACHED_LOW_SHARE`).
+
+**Reasoning removal.** For each Anthropic request with adaptive thinking, the package removes the `thinking` and `redacted_thinking` blocks of all assistant messages before the last one. It puts a copy of the cache marker of pi on the last user message before the last answer, so the next request still reads the cache. The session file keeps all reasoning. The model loses its older reasoning, but the text, the tool calls, and the tool results stay. If the edit cannot be safe (for example, at the limit of 4 cache markers), the request goes out unchanged.
+
+Each compaction entry that the package writes has `details.smartCompaction` (`version` and `style`). A cached summary also has `details.summarySource: "cache"`. `pi-compaction-measure` uses these keys.
+
+## Results
+
+These numbers come from `pi-compaction-measure` on the sessions of the author: one user, Claude Opus with a 1,000,000-token window, 12 sessions, 126 compactions, from 2026-12-02 to 2026-12-05. An earlier private version of this package wrote the package summaries, in the STE style.
+
+| Group | Count | Sessions | Median words | Mean tokens before | Mean reduction | Re-reads per 100 | No re-reads | Mean summary cost |
+|---|---|---|---|---|---|---|---|---|
+| pi summary (no package) | 6 | 2 | 4,077 | 380,807 | 5.76 | 1.43 | 67% | $1.87 |
+| package summary, threshold | 55 | 3 | 6,772 | 218,055 | 2.18 | 8.08 | 38% | $1.12 |
+| package summary, compact_context | 37 | 10 | 4,853 | 311,490 | 3.20 | 2.28 | 68% | $1.02 |
+| cached summary | 28 | 8 | 1,589.5 | 321,611 | 3.55 | 0.74 | 86% | $0.20 |
+
+"Mean reduction" is the tokens before divided by the tokens after. "Re-reads per 100" counts the `read` calls of a file that the compaction removed from the context, in the 40 requests after the compaction, for each 100 of those requests. A low value shows that the summary kept what the model needed.
+
+- **The summary size fix.** Before the word limit, package summaries had up to 24,000 words, and one summary failed at the output cap. After the fix, all compactions used the package summary, with no fallback to the pi summary. A failed compaction writes no entry to the session file, so the files cannot count failures directly.
+- **The cached summary.** In one test, a cached summary cost $0.06, and a pi summary of the same context cost about $0.92. 99.56% of its input came from the cache.
+- **Plain and STE.** In 2 tests on Claude Opus, the plain and the STE summaries both kept 12 of 12 test items and all 6 headings.
+
+Limits of these numbers:
+
+- There is no controlled test. Each group has different tasks, so the groups are not directly comparable.
+- The data comes from one user and one model family.
+- The groups are small. The pi group has 6 compactions from 2 sessions.
+- The measured summaries used the STE style, and most used a limit of 8,000 words. The package ships the plain style and a limit of 7,600 words. The plain style has only the 2 tests above.
+- The effect of a long context on the quality of the answers is not measured.
+
+## Measure your own sessions
+
+`pi-compaction-measure` reads your pi session files and shows the same table for your sessions. It reads local files only, makes no network request, and prints no summary text.
+
+Install it with Rust 1.85 or later:
+
+```
+cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction pi-compaction-measure
+```
+
+Or download a binary for Linux, macOS, or Windows from the [releases](https://github.com/f-tachyonlabs/pi-smart-compaction/releases). Each binary has a SHA-256 checksum file.
+
+Use it:
+
+```
+pi-compaction-measure                      # the sessions folder of pi
+pi-compaction-measure --since 2026-12-01   # only the compactions from this day
+pi-compaction-measure ~/old-sessions       # a folder or files
+```
+
+To share your results, open an issue with the [results template](https://github.com/f-tachyonlabs/pi-smart-compaction/issues/new?template=results.md). Paste the table only. Do not paste `--json` output, summaries, or file paths.
+
+[docs/measure.md](docs/measure.md) gives the options, the groups, the JSON keys, and the exit codes.
+
+## Errors
+
+Each warning and each stop of the package ends with a code. The last line gives the fix. In print mode, a stop of `apply` or `reset` goes to stderr, and pi exits with code 1.
+
+| Code | Meaning | Fix |
+|---|---|---|
+| SC_SETTINGS_PARSE | settings.json does not parse. | Fix the JSON in <path>, then run the command again. |
+| SC_SETTINGS_LOCKED | Another program holds settings.json.lock. | Run the command again. |
+| SC_SETTINGS_CHANGED | settings.json changed during the confirmation. | Run the command again. |
+| SC_SETTINGS_WRITE | The write of settings.json failed. | Check the permissions of <path>, then run the command again. |
+| SC_SETTINGS_LOAD | pi cannot load the compaction settings. | Fix settings.json. pi uses its defaults until then. |
+| SC_NEEDS_YES | The command has no UI for the confirmation, and --yes is missing. | Run /smart-compaction <sub> --yes to write these changes. |
+| SC_NO_STATE | reset found no earlier apply. | No action needed: apply did not change this agent directory. |
+| SC_STATE_FILE | smart-compaction-state.json is not valid. apply and reset stop until you fix it. | Fix <file>, or delete it. The backups folder next to settings.json keeps each earlier settings.json. |
+| SC_POLICY_FILE | config.json or smart-compaction.json is not valid. The message tells which values apply until you fix the file. | Fix <file>. |
+| SC_SWITCH_VALUE | A switch has an unknown value. The package ignores the value: the next source (the file, then the default) applies. | Use one of: <values>. |
+| SC_TEXT_FILE | A text file of the package is missing or not valid. | Install the package again. The built-in text applies. |
+| SC_DRIFT | After the opt-in, the threshold of a model differs from the policy. | Run /smart-compaction apply. If a trusted project sets this value, change it there. |
+| SC_POLICY_CHANGED | The policy changed after the last apply. | Run /smart-compaction apply. |
+| SC_COMPACTION_OFF | After the opt-in, automatic compaction is off. | Set compaction.enabled to true in settings.json, or delete the key. |
+| SC_WINDOW_SMALL | The window of the model is too small for the system prompt. | Use a model with a larger window. |
+| SC_CONFLICT | Another extension owns the compact_context tool. | Remove one of the two packages, then run /reload. |
+| SC_SUMMARY_FAILED | The package summary failed. pi wrote its default summary. | No action needed. Report the error if it repeats. |
+| SC_SUMMARY_RETRY | A summary request failed, and pi tries it again. | No action needed. |
+| SC_CACHED_LOW_SHARE | The cached summary read less than 50% of its input from the cache. | No action needed: compact_context uses the pi summary until the next session. |
+| SC_REASONING_FAILED | The reasoning removal failed. | No action needed: pi sent the request unchanged. Report the error if it repeats. |
+| SC_NOTE_FAILED | A context note failed. | No action needed. Report the error if it repeats. |
+| SC_MEASURE_NO_SESSIONS | pi-compaction-measure found no session files. | Pass a folder, or set PI_CODING_AGENT_SESSION_DIR. |
+| SC_MEASURE_SESSION_DIR | settings.json sets sessionDir to a folder that pi-compaction-measure did not read. | Run: pi-compaction-measure <dir> |
+| SC_TOOL_TOO_SMALL | compact_context: the context is too small for a compaction. | No action needed. The model continues the task. |
+| SC_TOOL_RECENT | compact_context: pi compacted the context a short time ago. | No action needed. The model continues the task. |
+| SC_TOOL_PLANNED | compact_context: this step already has a planned compaction. | No action needed. The model continues the task. |
+| SC_TOOL_NOT_AVAILABLE | compact_context: the compaction function of pi did not load. | Update the package or pi. pi still compacts at its threshold. |
+| SC_TOOL_NO_THRESHOLD | compact_context: pi cannot measure the context, or automatic compaction is off. | Use a model with a known window, and keep automatic compaction on. |
+| SC_TOOL_NOTHING | compact_context: there is nothing to compact. | No action needed. The model continues the task. |
+| SC_TOOL_FAILED | compact_context failed. The context did not change. | No action needed. pi still compacts at its threshold. |
+
+## Compatibility
+
+- pi 1.7.0 and later. CI runs the tests with pi 1.7.0 and with the newest pi each week.
+- Node.js 22.19 or later (the requirement of pi).
+- The `compact_context` tool imports `prepareCompaction` from `dist/core/compaction/compaction.js` of the installed pi. This file is not a public API of pi. If a new pi moves or changes it, the tool gives `SC_TOOL_NOT_AVAILABLE`, and pi still compacts at its threshold. The other parts do not use this file.
+- The cached summary copies two small functions of pi (`computeFileLists` and `formatFileOperations`, MIT). A test compares the copies with the installed pi.
+
+## Other compaction packages
+
+pi runs the summary hook of each installed package, one after the other, and keeps only the last result. Each hook still sends its own summary request, and each request costs money. Thus, with two summary packages, you pay for two summaries, and pi uses one.
+
+Packages on npm that also write or change the summary (checked 2026-12-05): `pi-cached-compaction`, `pi-compaction-cache`, `proper-compact`, `pi-precompact`, `@thgilciffart/pi-compaction`, and `pi-cache-compact-preserved-messages`. If another installed extension has "compact" in the name of a command or a tool, `/smart-compaction` shows the line "Other packages may also change compaction: …". This line is a hint from the names only. It does not change the behavior.
+
+Do not install two packages that register the `compact_context` tool:
+
+- When both load at the start of pi, pi stops with the error `Tool "compact_context" conflicts with …` and exits with code 1. Remove one of the two packages.
+- When the other package loads first and this package loads later (for example, with `/reload`, or in an SDK host), this package goes into passive mode: it does nothing, and `/smart-compaction` shows `passive (another package owns compact_context: …)` with the code `SC_CONFLICT`.
+- When this package loads first, it cannot see the other package. Then the error of pi above shows the conflict.
+
+## Upgrade
+
+The install line has a version tag, for example `@v0.1.0`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+
+```
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v<new version>
+```
+
+pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What changes for you" in [CHANGELOG.md](CHANGELOG.md). If the policy changed and you opted in, run `/smart-compaction apply` again.
+
+## Uninstall
+
+1. If you ran `apply`, run `/smart-compaction reset` in each agent folder where you ran it. It puts back your old values.
+2. Remove the package:
+
+   ```
+   pi remove git:github.com/f-tachyonlabs/pi-smart-compaction
+   ```
+
+These files stay in the agent folder. You can delete them:
+
+- `smart-compaction.json` (your switches and policy keys, if you made the file).
+- `backups/settings.json.*.smart-compaction` (the backups of `apply` and `reset`).
+- `backups/settings.json.smart-compaction-changes-*.txt` (the change lists).
+
+## Development
+
+```
+bun install
+bun run test                    # the bun tests
+bun run check                   # the bun tests and the privacy scan
+cd measure && cargo test        # the tests of the measure tool
+scripts/load-check.sh . node_modules/.bin/pi   # load the package in real pi
+```
+
+`PI_PACKAGE_DIR` selects another pi for the tests. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Credits
+
+- [pi](https://github.com/earendil-works/pi) (MIT). The package copies two small functions of pi for the file lists.
+- The ideas of [facebookresearch/context-language-models](https://github.com/facebookresearch/context-language-models) and of the NVIDIA NeMo article on context compaction. These are references only. The package has no code from them.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
