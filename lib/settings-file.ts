@@ -1,10 +1,30 @@
-// The "compaction" key of a settings.json file.
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+// The "compaction" key of a settings.json file: the merge of the policy values, the change list, pi's lock, and the checked write.
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { CODES, ScError } from "./codes.ts";
 import type { CompactionBlock } from "./policy.ts";
 
+/** The two fields that apply and reset change. */
+export type ChangeField = "reserveTokens" | "keepRecentTokens";
+const FIELDS: readonly ChangeField[] = ["reserveTokens", "keepRecentTokens"];
+
+/**
+ * One change of one field. model null means the top-level field of the compaction object.
+ * A null value means that the field is absent.
+ */
+export interface Change {
+	model: string | null;
+	field: ChangeField;
+	old: number | null;
+	new: number | null;
+}
+
+type Json = Record<string, unknown>;
+const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
+const fmt = (n: number) => n.toLocaleString("en-US");
+
 /** Deep equality for JSON values. The order of object keys is not important. */
-function jsonEqual(a: unknown, b: unknown): boolean {
+export function jsonEqual(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
 	if (Array.isArray(a) !== Array.isArray(b)) return false;
@@ -12,61 +32,213 @@ function jsonEqual(a: unknown, b: unknown): boolean {
 		const other = b as unknown[];
 		return a.length === other.length && a.every((value, i) => jsonEqual(value, other[i]));
 	}
-	const left = a as Record<string, unknown>;
-	const right = b as Record<string, unknown>;
+	const left = a as Json;
+	const right = b as Json;
 	const keys = Object.keys(left);
 	return keys.length === Object.keys(right).length && keys.every((key) => key in right && jsonEqual(left[key], right[key]));
 }
 
-/** Parse the text of a settings.json file. It throws "settings.json does not parse: <reason>". */
-export function parseSettings(text: string): Record<string, unknown> {
+/** Parse the text of a settings.json file. A parse error or a value that is not an object throws ScError SC_SETTINGS_PARSE. */
+export function parseSettings(text: string, path = "settings.json"): Json {
+	const fail = (reason: string) => new ScError("SC_SETTINGS_PARSE", `${path} does not parse: ${reason}.`, CODES.SC_SETTINGS_PARSE.fix.replace("{path}", path));
 	let settings: unknown;
 	try {
 		settings = JSON.parse(text.replace(/^\uFEFF/, ""));
 	} catch (err) {
-		throw new Error(`settings.json does not parse: ${(err as Error).message}`);
+		throw fail((err as Error).message);
 	}
-	if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-		throw new Error("settings.json does not parse: the file must contain a JSON object");
+	if (!isObject(settings)) throw fail("the file must contain a JSON object");
+	return settings;
+}
+
+/** The value of a field as a change value: absent is null. */
+const fieldValue = (entry: unknown, field: ChangeField): number | null => {
+	if (!isObject(entry) || !(field in entry)) return null;
+	return entry[field] as number;
+};
+
+/**
+ * The changes that put the policy block into the current compaction object, and the result.
+ * - The top-level reserveTokens and keepRecentTokens get the values of the block.
+ * - For each key of block.modelOverrides and each registry key, only these two fields change: they get the value of the
+ *   block, or go away when the block has no value. An entry that becomes empty goes away.
+ * - enabled stays as it is, and the merge never adds it. All other keys, other models, and other fields stay.
+ * - A field counts as a change only when the value differs.
+ * The order: the top-level fields, then the models in sorted order.
+ */
+export function mergeCompaction(current: unknown, block: CompactionBlock, registryKeys: readonly string[]): { compaction: Json; changes: Change[] } {
+	const base = isObject(current) ? current : {};
+	const overrides = isObject(base.modelOverrides) ? base.modelOverrides : {};
+	const changes: Change[] = [];
+	const add = (model: string | null, field: ChangeField, old: number | null, next: number | null) => {
+		if (old !== next) changes.push({ model, field, old, new: next });
+	};
+	for (const field of FIELDS) add(null, field, fieldValue(base, field), block[field]);
+	const keys = [...new Set([...Object.keys(block.modelOverrides), ...registryKeys])].sort();
+	for (const key of keys) {
+		const wanted = block.modelOverrides[key];
+		for (const field of FIELDS) add(key, field, fieldValue(overrides[key], field), wanted?.[field] ?? null);
 	}
-	return settings as Record<string, unknown>;
+	return { compaction: applyChanges(base, changes), changes };
 }
 
 /**
- * Put the block into the text of a settings.json file. Other keys and their order stay.
- * The text stays byte-identical when the file already holds an equal block.
+ * Put the new value of each change into a copy of the compaction object. null deletes the field. An entry that becomes empty
+ * goes away, and a modelOverrides object that becomes empty goes away too. reset uses this function with old and new swapped.
  */
-export function replaceCompaction(text: string, block: CompactionBlock): { changed: boolean; text: string } {
-	const object = parseSettings(text);
-	if (jsonEqual(object.compaction, block)) return { changed: false, text };
-	object.compaction = block; // An existing key keeps its position. A new key goes last.
-	return { changed: true, text: `${JSON.stringify(object, null, 2)}\n` };
+export function applyChanges(current: unknown, changes: readonly Change[]): Json {
+	const result: Json = isObject(current) ? structuredClone(current) : {};
+	for (const change of changes) {
+		if (change.model === null) {
+			if (change.new === null) delete result[change.field];
+			else result[change.field] = change.new;
+			continue;
+		}
+		if (!isObject(result.modelOverrides)) {
+			if (change.new === null) continue;
+			result.modelOverrides = {};
+		}
+		const overrides = result.modelOverrides as Json;
+		if (!isObject(overrides[change.model])) {
+			if (change.new === null) continue;
+			overrides[change.model] = {};
+		}
+		const entry = overrides[change.model] as Json;
+		if (change.new === null) delete entry[change.field];
+		else entry[change.field] = change.new;
+		if (Object.keys(entry).length === 0) {
+			delete overrides[change.model];
+			if (Object.keys(overrides).length === 0) delete result.modelOverrides;
+		}
+	}
+	return result;
+}
+
+/** One line for each change: "<model or (all models)> <field>: <old or absent> → <new or absent>". */
+export function changeLines(changes: readonly Change[]): string[] {
+	const value = (n: number | null) => (n === null ? "absent" : typeof n === "number" ? fmt(n) : JSON.stringify(n));
+	return changes.map((c) => `${c.model ?? "(all models)"} ${c.field}: ${value(c.old)} → ${value(c.new)}`);
+}
+
+/** The counts of the changes: added (old absent), removed (new absent), and changed (both set). */
+export function countChanges(changes: readonly Change[]): { added: number; changed: number; removed: number } {
+	const counts = { added: 0, changed: 0, removed: 0 };
+	for (const c of changes) {
+		if (c.old === null) counts.added++;
+		else if (c.new === null) counts.removed++;
+		else counts.changed++;
+	}
+	return counts;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const stamp = (d: Date) =>
 	`${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 
+/** A path in dir that does not exist yet: name(stamp), else name(stamp-2), name(stamp-3), and so on. */
+function freePath(dir: string, name: (s: string) => string, now: Date): string {
+	let path = join(dir, name(stamp(now)));
+	for (let n = 2; existsSync(path); n++) path = join(dir, name(`${stamp(now)}-${n}`));
+	return path;
+}
+
+/** Write the full change list to <backupDir>/<settingsName>.smart-compaction-changes-<stamp>.txt. The result is the path. */
+export function writeChangeFile(backupDir: string, settingsName: string, lines: readonly string[], now: Date = new Date()): string {
+	mkdirSync(backupDir, { recursive: true });
+	const path = freePath(backupDir, (s) => `${settingsName}.smart-compaction-changes-${s}.txt`, now);
+	writeFileSync(path, lines.length > 0 ? `${lines.join("\n")}\n` : "", { flag: "wx" });
+	return path;
+}
+
+/** Wait ms milliseconds. The lock wait is short, and the command runs one time, so a blocking wait is acceptable. */
+const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 /**
- * Write the block into a settings.json file. With a change, copy the old file to backupDir first,
- * then write a temporary file and rename it. With no change, do nothing.
+ * Run fn while this process holds pi's lock of settings.json. pi (proper-lockfile) uses the folder "<settingsPath>.lock"
+ * next to the path as given (not next to the link target). If the folder exists, try again every 20 ms for waitMs.
+ * A lock folder older than staleMs is stale: remove it. At the end, throw ScError SC_SETTINGS_LOCKED.
+ * The lock folder goes away after fn returns or throws.
  */
-export function writeCompaction(
-	path: string,
-	block: CompactionBlock,
+export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { waitMs?: number; staleMs?: number } = {}): T {
+	const waitMs = opts.waitMs ?? 1_000;
+	const staleMs = opts.staleMs ?? 10_000;
+	const lock = `${settingsPath}.lock`;
+	const start = Date.now();
+	for (;;) {
+		try {
+			mkdirSync(lock);
+			break;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+				throw new ScError("SC_SETTINGS_WRITE", `the lock ${lock} cannot be made: ${(err as Error).message}.`, CODES.SC_SETTINGS_WRITE.fix.replace("{path}", dirname(lock)));
+			}
+		}
+		let age = 0;
+		try {
+			age = Date.now() - statSync(lock).mtimeMs;
+		} catch {
+			// The other program removed its lock. Try again at once.
+			continue;
+		}
+		if (age > staleMs) {
+			rmSync(lock, { recursive: true, force: true });
+			continue;
+		}
+		if (Date.now() - start >= waitMs) {
+			throw new ScError("SC_SETTINGS_LOCKED", `another program holds ${lock}.`, CODES.SC_SETTINGS_LOCKED.fix);
+		}
+		sleep(20);
+	}
+	try {
+		return fn();
+	} finally {
+		rmSync(lock, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Write nextCompaction into settings.json while this process holds pi's lock.
+ * - Read the file again (a missing file counts as {}). If its compaction is not equal to expectedCompaction, throw SC_SETTINGS_CHANGED.
+ * - Copy the old file to <backupDir>/settings.json.<stamp>.smart-compaction. A missing file gets no backup.
+ * - Write a temporary file and rename it over the target of a link, so a symlinked settings.json stays a link.
+ * Other keys and their order stay. A write error throws SC_SETTINGS_WRITE that names the backup.
+ * duringLock is for tests: it runs first inside the lock.
+ */
+export function writeSettingsChecked(
+	settingsPath: string,
+	expectedCompaction: unknown,
+	nextCompaction: Json,
 	backupDir: string,
 	now: Date = new Date(),
-): { changed: boolean; backup?: string } {
-	const result = replaceCompaction(readFileSync(path, "utf8"), block);
-	if (!result.changed) return { changed: false };
-	mkdirSync(backupDir, { recursive: true });
-	let backup = join(backupDir, `${basename(path)}.${stamp(now)}.smart-compaction`);
-	for (let n = 2; existsSync(backup); n++) backup = join(backupDir, `${basename(path)}.${stamp(now)}-${n}.smart-compaction`);
-	copyFileSync(path, backup, constants.COPYFILE_EXCL);
-	// Write through a link: the rename goes to the target, so a symlinked settings.json stays a link.
-	const target = realpathSync(path);
-	const temporary = join(dirname(target), `.${basename(target)}.tmp-${process.pid}`);
-	writeFileSync(temporary, result.text, { mode: statSync(target).mode & 0o777 });
-	renameSync(temporary, target);
-	return { changed: true, backup };
+	duringLock?: () => void,
+): { backup?: string } {
+	return withSettingsLock(settingsPath, () => {
+		duringLock?.();
+		const exists = existsSync(settingsPath);
+		const settings = exists ? parseSettings(readFileSync(settingsPath, "utf8"), settingsPath) : {};
+		if (!jsonEqual(settings.compaction, expectedCompaction)) {
+			throw new ScError("SC_SETTINGS_CHANGED", `the compaction settings in ${settingsPath} changed after the preview.`, CODES.SC_SETTINGS_CHANGED.fix);
+		}
+		settings.compaction = nextCompaction; // An existing key keeps its position. A new key goes last.
+		const text = `${JSON.stringify(settings, null, 2)}\n`;
+		let backup: string | undefined;
+		let temporary: string | undefined;
+		try {
+			if (exists) {
+				mkdirSync(backupDir, { recursive: true });
+				backup = freePath(backupDir, (s) => `${basename(settingsPath)}.${s}.smart-compaction`, now);
+				copyFileSync(settingsPath, backup, constants.COPYFILE_EXCL);
+			}
+			const target = exists ? realpathSync(settingsPath) : settingsPath;
+			temporary = join(dirname(target), `.${basename(target)}.tmp-${process.pid}`);
+			writeFileSync(temporary, text, exists ? { mode: statSync(target).mode & 0o777 } : {});
+			renameSync(temporary, target);
+			temporary = undefined;
+		} catch (err) {
+			if (temporary) rmSync(temporary, { force: true });
+			const saved = backup ? ` The backup is ${backup}.` : "";
+			throw new ScError("SC_SETTINGS_WRITE", `the write of ${settingsPath} failed: ${(err as Error).message}.${saved}`, CODES.SC_SETTINGS_WRITE.fix.replace("{path}", settingsPath));
+		}
+		return backup ? { backup } : {};
+	});
 }
