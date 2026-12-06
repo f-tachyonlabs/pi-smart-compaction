@@ -104,6 +104,7 @@ export async function writeSummary(
 	deps: Pick<Deps, "compact" | "getSupportedThinkingLevels">,
 	onRetry?: (level: string) => void,
 	callbacks?: unknown,
+	onFailedAttempt?: () => void,
 ): Promise<any> {
 	carryFileLists(req.preparation, req.branchEntries);
 	const instructions = req.policyText === undefined ? req.focus?.trim() || undefined : mergeInstructions(req.focus, req.policyText);
@@ -114,6 +115,8 @@ export async function writeSummary(
 		return await run(instructions, pickThinking(supported, capThinking(req.sessionLevel) ?? "off"));
 	} catch (err) {
 		if (req.signal?.aborted || !errorText(err).includes(TOKEN_CAP_TEXT)) throw err;
+		// The first request cost money and gave no summary. The result line counts it.
+		onFailedAttempt?.();
 	}
 	// The reasoning and the text use the same output token cap. The retry uses the lowest level of the model,
 	// so the text gets most of the cap. The pi default summary does not help here: it uses the session level

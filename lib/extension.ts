@@ -12,6 +12,7 @@ import {
 	summaryWordLimit,
 } from "./policy.ts";
 import { otherCompactionPackages, toolOwner } from "./guard.ts";
+import { type ResultLineData, estimateAfter, resultLine } from "./result-line.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
 import { type Deps, type ExtensionState, type Marker, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
@@ -119,8 +120,16 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 	/**
 	 * Write a summary through writeSummary. The policy text is the summary text, or undefined when the summary switch is off.
 	 * The summary hook and the compact_context tool use this closure. An error goes to the caller.
+	 * attempts.failed counts the requests that failed before the result: a token-cap failure and each retry of pi compact().
 	 */
-	const summarize = async (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) => {
+	const summarize = async (
+		ctx: any,
+		preparation: any,
+		branchEntries: any[],
+		focus: string | undefined,
+		signal: AbortSignal | undefined,
+		attempts: { failed: number } = { failed: 0 },
+	) => {
 		const result = await writeSummary(
 			{
 				preparation,
@@ -140,15 +149,22 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 			// The retry callbacks of pi compact(). pi shows a retry of its own summary; this note does the same for the package summary.
 			{
 				onRetryScheduled: (attempt: number, maxAttempts: number, delayMs: number, errorMessage: string) => {
+					attempts.failed++;
 					if (!ctx.hasUI) return;
 					const what = `summary attempt ${attempt} of ${maxAttempts} failed (${errorText(errorMessage)}). pi tries again in ${Math.round(delayMs / 1000)} s.`;
 					ctx.ui.notify(scText("SC_SUMMARY_RETRY", what, CODES.SC_SUMMARY_RETRY.fix), "warning");
 				},
 			},
+			() => {
+				attempts.failed++;
+			},
 		);
 		// pi keeps the details of an extension compaction. The marker tells pi-compaction-measure the package and the style.
 		return { ...result, details: { ...(result.details ?? {}), smartCompaction: marker } };
 	};
+
+	/** The estimate of the context size after a compaction, or undefined when the entry file gave no estimateTokens. */
+	const sizeAfter = (preparation: any, summary: string) => (deps.estimateTokens ? estimateAfter(preparation, summary, deps.estimateTokens) : undefined);
 
 	// The context notes and the compact_context tool. The trigger switch "off" turns them off.
 	if (switches.trigger === "off") {
@@ -164,6 +180,7 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 			settingsFor,
 			warnOnce,
 			summarize,
+			sizeAfter,
 			marker,
 			loadPrepareCompaction: deps.loadPrepareCompaction,
 			// The cached summary of compact_context. The first reason that applies turns it off.
@@ -186,7 +203,17 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		});
 	}
 
+	/**
+	 * The result line of the last summary of the threshold path. session_compact shows it only when pi kept this summary:
+	 * the hook of another package that runs later can replace it.
+	 */
+	let pendingLine: { summary: string; data: ResultLineData } | undefined;
+	realPi.on("session_start", () => {
+		pendingLine = undefined;
+	});
+
 	pi.on("session_before_compact", async (event: any, ctx: any) => {
+		pendingLine = undefined;
 		// pi makes its own summary from the same preparation when this hook returns nothing. pi does not carry the
 		// file lists of an earlier extension compaction, so add them in each case.
 		if (event.preparation?.fileOps) carryFileLists(event.preparation, event.branchEntries ?? []);
@@ -195,12 +222,31 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		if (!model || isVirtualModel(model)) return;
 		// All steps stay in the try block. Any error gives one warning, and then pi tries its default summary.
 		try {
-			return { compaction: await summarize(ctx, event.preparation, event.branchEntries ?? [], event.customInstructions, event.signal) };
+			const attempts = { failed: 0 };
+			const compaction = await summarize(ctx, event.preparation, event.branchEntries ?? [], event.customInstructions, event.signal, attempts);
+			pendingLine = {
+				summary: compaction.summary,
+				data: {
+					before: event.preparation.tokensBefore,
+					after: sizeAfter(event.preparation, compaction.summary),
+					source: "pi",
+					usage: compaction.usage,
+					failedAttempts: attempts.failed,
+				},
+			};
+			return { compaction };
 		} catch (err) {
 			if (event.signal?.aborted) return;
 			const what = `the summary failed: ${errorText(err)}. pi now tries its default summary.`;
 			if (ctx.hasUI) ctx.ui.notify(scText("SC_SUMMARY_FAILED", what, CODES.SC_SUMMARY_FAILED.fix), "warning");
 		}
+	});
+
+	pi.on("session_compact", (event: any, ctx: any) => {
+		const pending = pendingLine;
+		pendingLine = undefined;
+		if (!pending || !event?.fromExtension || event.compactionEntry?.summary !== pending.summary) return;
+		if (ctx?.hasUI) ctx.ui.notify(resultLine(pending.data), "info");
 	});
 
 	pi.on("session_before_tree", (event: any, ctx: any) => {

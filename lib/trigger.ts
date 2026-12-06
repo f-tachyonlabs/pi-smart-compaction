@@ -14,6 +14,7 @@ import {
 } from "./cached-summary.ts";
 import { CODES, scText } from "./codes.ts";
 import type { PrepareCompaction } from "./pi-internal.ts";
+import { resultLine } from "./result-line.ts";
 import {
 	CACHED_SUMMARY_MIN_SHARE,
 	type EffectiveCompaction,
@@ -86,7 +87,16 @@ export interface TriggerOptions {
 	/** The marker for details.smartCompaction of each compaction entry. */
 	marker: Marker;
 	/** Write a summary through the shared summary path (lib/summary.ts). The details of the result have the marker. */
-	summarize: (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) => Promise<any>;
+	summarize: (
+		ctx: any,
+		preparation: any,
+		branchEntries: any[],
+		focus: string | undefined,
+		signal: AbortSignal | undefined,
+		attempts?: { failed: number },
+	) => Promise<any>;
+	/** The estimate of the context size after a compaction (lib/result-line.ts), or undefined without pi estimateTokens. */
+	sizeAfter?: (preparation: any, summary: string) => number | undefined;
 	/** Load prepareCompaction from the installed pi (lib/pi-internal.ts). */
 	loadPrepareCompaction?: () => Promise<PrepareCompaction>;
 	/** The cached summary of compact_context. Without this key, compact_context uses only the pi summary. */
@@ -304,6 +314,8 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 			carryFileLists(preparation, branch);
 			const cs = state.cachedSummary as CachedSummaryState;
 			let entry: any;
+			/** The requests that failed before the summary of the entry. */
+			const attempts = { failed: 0 };
 			try {
 				const attempt = await tryCached(event, ctx, planned.keep, effective);
 				if (ctx.signal?.aborted) return;
@@ -343,7 +355,7 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 						}
 					}
 					if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, PI_STATUS);
-					const result = await summarize(ctx, preparation, branch, planned.keep, ctx.signal);
+					const result = await summarize(ctx, preparation, branch, planned.keep, ctx.signal, attempts);
 					const { summary, firstKeptEntryId, details, usage } = result;
 					entry = charged
 						? {
@@ -357,6 +369,16 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 				}
 			} finally {
 				if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+			}
+			if (ctx.hasUI) {
+				const line = resultLine({
+					before: preparation.tokensBefore,
+					after: options.sizeAfter?.(preparation, entry.summary),
+					source: entry.details?.summarySource === "cache" ? "cache" : "pi",
+					usage: entry.usage,
+					failedAttempts: attempts.failed,
+				});
+				ctx.ui.notify(line, "info");
 			}
 			// After the compaction, the next measurement sets a new base and the base of the growth rule.
 			last = undefined;

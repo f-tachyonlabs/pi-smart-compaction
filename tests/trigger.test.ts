@@ -38,6 +38,8 @@ const NOTE_420K =
 
 /** A hidden note entry with the given text. */
 const noteEntry = (content: string) => ({ type: "custom_message", customType: "smart-compaction:context", content, display: false });
+/** The start of a result line: the package name and a token count. */
+const RESULT_LINE = /^smart-compaction: [\d,]+ (tokens|→)/;
 /** The event of a compaction of pi at the threshold. */
 const COMPACT_EVENT = { type: "session_compact", reason: "threshold", willRetry: false };
 
@@ -58,6 +60,8 @@ interface Options {
 	blockImages?: boolean;
 	/** convertToLlm of pi. The default is the real function. A key with the value undefined gives no function. */
 	convertToLlm?: ((messages: any[]) => any[]) | undefined;
+	/** estimateTokens of pi. The default is no function: the result line has no size after. */
+	estimateTokens?: (message: any) => number;
 }
 
 /** register() with fakePi and a fake ctx. step() sets the context size and emits turn_end. */
@@ -70,6 +74,7 @@ function setup(options: Options = {}) {
 		loadPrepareCompaction: options.load,
 		getSupportedThinkingLevels,
 		convertToLlm: "convertToLlm" in options ? options.convertToLlm : convertToLlm,
+		estimateTokens: options.estimateTokens,
 		SettingsManager: {
 			create: () => ({ getCompactionSettings, getRetrySettings: () => RETRY, getBlockImages: () => options.blockImages === true }),
 		},
@@ -79,13 +84,15 @@ function setup(options: Options = {}) {
 		env: options.env ?? {},
 	});
 	const notes: Array<[string, string]> = [];
+	/** The result lines (lib/result-line.ts). They do not go into notes, so that each test of notes checks only the other messages. */
+	const results: string[] = [];
 	const statuses: Array<[string, unknown]> = [];
 	/** The context size that getContextUsage gives. */
 	let tokens: number | null = null;
 	const ctx: any = {
 		hasUI: true,
 		ui: {
-			notify: (message: string, type: string) => notes.push([message, type]),
+			notify: (message: string, type: string) => (type === "info" && RESULT_LINE.test(message) ? results.push(message) : notes.push([message, type])),
 			setStatus: (key: string, text: unknown) => statuses.push([key, text]),
 		},
 		model: HAIKU,
@@ -107,7 +114,7 @@ function setup(options: Options = {}) {
 		size(value);
 		return pi.emit("turn_end", { entries, toolResults: [], outcome }, ctx);
 	};
-	return { pi, state, ctx, notes, statuses, size, step };
+	return { pi, state, ctx, notes, results, statuses, size, step };
 }
 
 describe("notes", () => {
@@ -760,7 +767,7 @@ describe("tool", () => {
 	});
 
 	test("the retry after a token-cap error: the compaction entry and the info text", async () => {
-		const { calls, execute, notes, size, sm, step } = await toolSetup({
+		const { calls, execute, notes, results, size, sm, step } = await toolSetup({
 			ctx: { model: OPUS },
 			before: (call) => {
 				if (call === 1) throw new Error(CAP);
@@ -771,6 +778,7 @@ describe("tool", () => {
 		expect(await step(200_000)).toEqual({ entries: [compactionEntry(sm.getBranch()[9].id)] });
 		expect(calls.map((args) => args[6])).toEqual(["medium", "low"]);
 		expect(notes).toEqual([["smart-compaction: the summary hit the token cap. A second attempt at thinking level low succeeded.", "info"]]);
+		expect(results).toEqual(["smart-compaction: 5,050 tokens, pi summary, 0% from cache (+1 failed attempt not counted)"]);
 	});
 
 	test("nothing to compact: a hidden message, and no summary request", async () => {
@@ -961,6 +969,33 @@ async function cachedSetup(options: CachedTestOptions = {}) {
 
 /** The UI text of a fallback. */
 const fallbackText = (reason: string) => `smart-compaction: the cached summary failed: ${reason}. pi writes the summary.`;
+
+describe("the result line of compact_context", () => {
+	test("a cached summary with a UI: one info line with the size, the kind, the cost, and the cache share", async () => {
+		const c = await cachedSetup({ estimateTokens: () => 1_000 });
+		await c.capture();
+		await c.run();
+		expect(c.results).toHaveLength(1);
+		expect(c.results[0]).toMatch(/^smart-compaction: 5,050 → ~[\d,]+ tokens, cached summary, \$0\.11, 97% from cache$/);
+	});
+
+	test("no UI: no line", async () => {
+		const c = await cachedSetup({ estimateTokens: () => 1_000, ctx: { hasUI: false } });
+		await c.capture();
+		await c.run();
+		expect(c.results).toEqual([]);
+		expect(c.notes).toEqual([]);
+	});
+
+	test("the pi summary: the line says pi summary", async () => {
+		const t = await toolSetup({ estimateTokens: () => 1_000 });
+		t.size(200_000);
+		await t.execute();
+		await t.pi.emit("turn_end", { type: "turn_end", entries: [], toolResults: [], outcome: "completed" }, t.ctx);
+		expect(t.results).toHaveLength(1);
+		expect(t.results[0]).toMatch(/^smart-compaction: 5,050 → ~[\d,]+ tokens, pi summary, 0% from cache$/);
+	});
+});
 
 describe("cached summary", () => {
 	test("success: one cached request, no pi summary, and the entry has the reply text, the file lists, and the usage of the reply", async () => {

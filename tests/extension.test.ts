@@ -117,7 +117,15 @@ const fakeSettings = (eff = { enabled: true, reserveTokens: 400_001, keepRecentT
 });
 
 function setup(
-	options: { compact?: (...args: any[]) => any; levels?: (model: any) => string[]; eff?: any; pkgDir?: string; env?: Record<string, string | undefined>; agentDir?: string } = {},
+	options: {
+		compact?: (...args: any[]) => any;
+		levels?: (model: any) => string[];
+		eff?: any;
+		pkgDir?: string;
+		env?: Record<string, string | undefined>;
+		agentDir?: string;
+		estimateTokens?: (message: any) => number;
+	} = {},
 ) {
 	const pi = fakePi();
 	const calls: any[][] = [];
@@ -135,6 +143,7 @@ function setup(
 		pkgDir: options.pkgDir ?? PKG,
 		entryPath: join(PKG, "extensions/smart-compaction.ts"),
 		env: options.env ?? {},
+		estimateTokens: options.estimateTokens,
 	});
 	return { pi, calls, state };
 }
@@ -724,5 +733,89 @@ describe("retry callbacks of the package summary", () => {
 		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
 		calls[0][10].onRetryScheduled(2, 3, 4_000, "x");
 		expect(notes).toEqual([]);
+	});
+});
+
+describe("the result line of the threshold path", () => {
+	const USAGE = { input: 1_000, output: 100, cacheRead: 3_000, cacheWrite: 0, totalTokens: 4_100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0123 } };
+	const summaryOf = (summary: string) => async () => ({ summary, firstKeptEntryId: "e5", tokensBefore: 210_000, usage: USAGE });
+	const before = (pi: any, ctx: any) => pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+	const compacted = (pi: any, ctx: any, summary: string, fromExtension = true) =>
+		pi.emit("session_compact", { type: "session_compact", compactionEntry: { type: "compaction", summary }, fromExtension, reason: "threshold", willRetry: false }, ctx);
+	const LINE = "smart-compaction: 210,000 → ~110,001 tokens, pi summary, $0.01, 75% from cache";
+
+	test("the line shows after session_compact with the same summary, one time", async () => {
+		const { pi } = setup({ compact: summaryOf("S"), estimateTokens: () => 50_000 });
+		const { ctx, notes } = fakeCtx();
+		await before(pi, ctx);
+		expect(notes).toEqual([]);
+		await compacted(pi, ctx, "S");
+		expect(notes).toEqual([[LINE, "info"]]);
+		await compacted(pi, ctx, "S");
+		expect(notes).toHaveLength(1);
+	});
+
+	test("another summary, or a compaction that is not from an extension: no line", async () => {
+		const { pi } = setup({ compact: summaryOf("S"), estimateTokens: () => 50_000 });
+		const { ctx, notes } = fakeCtx();
+		await before(pi, ctx);
+		await compacted(pi, ctx, "a summary of another package");
+		await before(pi, ctx);
+		await compacted(pi, ctx, "S", false);
+		expect(notes).toEqual([]);
+	});
+
+	test("no UI: no line; no estimateTokens: no size after", async () => {
+		const quiet = setup({ compact: summaryOf("S"), estimateTokens: () => 50_000 });
+		const headless = fakeCtx({ hasUI: false });
+		await before(quiet.pi, headless.ctx);
+		await compacted(quiet.pi, headless.ctx, "S");
+		expect(headless.notes).toEqual([]);
+		const plain = setup({ compact: summaryOf("S") });
+		const { ctx, notes } = fakeCtx();
+		await before(plain.pi, ctx);
+		await compacted(plain.pi, ctx, "S");
+		expect(notes).toEqual([["smart-compaction: 210,000 tokens, pi summary, $0.01, 75% from cache", "info"]]);
+	});
+
+	test("token cap: the line counts the failed first attempt", async () => {
+		const calls: any[][] = [];
+		const { pi } = setup({
+			estimateTokens: () => 50_000,
+			compact: async (...args: any[]) => {
+				calls.push(args);
+				if (calls.length === 1) throw new Error(CAP);
+				return { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000, usage: USAGE };
+			},
+		});
+		const { ctx, notes } = fakeCtx({ model: OPUS });
+		await before(pi, ctx);
+		await compacted(pi, ctx, "S2");
+		expect(notes.at(-1)).toEqual(["smart-compaction: 210,000 → ~110,001 tokens, pi summary, $0.01, 75% from cache (+1 failed attempt not counted)", "info"]);
+	});
+
+	test("a retry of pi compact(): the line counts each failed attempt", async () => {
+		const { pi } = setup({
+			estimateTokens: () => 50_000,
+			compact: async (...args: any[]) => {
+				args[10]?.onRetryScheduled?.(1, 3, 1_000, "overloaded");
+				args[10]?.onRetryScheduled?.(2, 3, 2_000, "overloaded");
+				return { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000, usage: USAGE };
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		await before(pi, ctx);
+		await compacted(pi, ctx, "S");
+		expect(notes.at(-1)).toEqual([`${LINE} (+2 failed attempts not counted)`, "info"]);
+	});
+
+	test("a new session forgets the stored summary", async () => {
+		const { pi } = setup({ compact: summaryOf("S"), estimateTokens: () => 50_000 });
+		const { ctx, notes } = fakeCtx();
+		await before(pi, ctx);
+		await pi.emit("session_start", { reason: "new" }, ctx);
+		const count = notes.length;
+		await compacted(pi, ctx, "S");
+		expect(notes).toHaveLength(count);
 	});
 });
