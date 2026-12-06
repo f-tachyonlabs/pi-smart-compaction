@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { USAGE, cachedSummaryStatusLine, reasoningStatusLine, runStatus, triggerStatusLines } from "../lib/command.ts";
+import { USAGE, cachedSummaryStatusLine, reasoningStatusLine, runDetails, runStatus, triggerStatusLines } from "../lib/command.ts";
 import { register } from "../lib/extension.ts";
 import { DEFAULT_POLICY, type ModelInfo, blockValues, buildCompactionBlock } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
@@ -198,9 +198,9 @@ describe("status lines", () => {
 	});
 });
 
-test("status: version, summary, reasoning, model values, notes, tool, cached summary, and registry", () => {
+test("details: version, summary, reasoning, model values, notes, tool, cached summary, and registry", () => {
 	const dir = agentDir();
-	const lines = runStatus(context(dir).ctx, deps(dir), onState({ cachedSummary: { mode: "on", cache: 3, fallback: 0 } }));
+	const lines = runDetails(context(dir).ctx, deps(dir), onState({ cachedSummary: { mode: "on", cache: 3, fallback: 0 } }));
 	const text = lines.join("\n");
 	expect(lines[0]).toBe(`smart-compaction ${VERSION}`);
 	for (const s of [
@@ -221,23 +221,104 @@ test("status: version, summary, reasoning, model values, notes, tool, cached sum
 	expect([at("Context notes:"), at("compact_context:"), at("Cached summary:")]).toEqual([at("Drift:") + 1, at("Drift:") + 2, at("Drift:") + 3]);
 });
 
-test("status: old settings give the start of pi, its percent of the window, and only the notes below the threshold of pi", () => {
+test("details: old settings give the start of pi, its percent of the window, and only the notes below the threshold of pi", () => {
 	// apply did not run. pi compacts at 200,000 tokens for each model.
 	const compaction = { enabled: true, reserveTokens: 800_001, keepRecentTokens: 40_000, modelOverrides: {} };
 	const dir = agentDir(JSON.stringify({ compaction }));
-	const lines = runStatus(context(dir).ctx, deps(dir), onState());
+	const lines = runDetails(context(dir).ctx, deps(dir), onState());
 	const at = lines.findIndex((line) => line.startsWith("Compaction:"));
 	expect(lines[at]).toBe("Compaction: on, starts at 200,000 tokens (20% of the window; threshold 600,000), reserveTokens 800,001, keepRecentTokens 40,000.");
 	expect(lines[at + 1]).toStartWith("Drift: smart-compaction: Compaction for anthropic/claude-haiku-5-5 starts at 200,000 tokens.");
 	expect(lines.slice(at + 2, at + 4)).toEqual(["Context notes: 150,000 (15%).", "compact_context: on, minimum 150,000 tokens."]);
 });
 
-test("status: with no model, the trigger lines follow the model line", () => {
+test("details: with no model, the trigger lines follow the model line", () => {
 	const dir = agentDir();
-	const lines = runStatus(context(dir, { model: undefined }).ctx, deps(dir), onState());
+	const lines = runDetails(context(dir, { model: undefined }).ctx, deps(dir), onState());
 	const at = lines.indexOf("Model: none selected.");
 	expect(at).toBeGreaterThan(0);
 	expect(lines.slice(at + 1, at + 4)).toEqual([...NO_MODEL, cachedSummaryStatusLine(onState())]);
+});
+
+describe("short status and details", () => {
+	const { writeState } = require("../lib/state.ts");
+	const OPT_IN = { version: "0.1.0", time: "2026-12-05T10:00:00.000Z", policy: DEFAULT_POLICY, changes: [] };
+	/** Old settings: pi compacts at 983,617 tokens for the 1M model. */
+	const OLD_SETTINGS = JSON.stringify({ compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 } });
+
+	test("no opt-in: two lines, the parts that are on, and the apply hint", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		expect(runStatus(context(dir).ctx, deps(dir), onState())).toEqual([
+			`smart-compaction ${VERSION}: on for anthropic/claude-haiku-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).`,
+			"Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.",
+		]);
+	});
+
+	test("a part that is off is left out; the STE style and summary off have their own words", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const off = envState("trigger", "off", { tool: "off", cachedSummary: { mode: "off", offReason: "x", cache: 0, fallback: 0 } });
+		const ste = { ...off, switches: { ...off.switches, style: "ste" } } as ExtensionState;
+		expect(runStatus(context(dir).ctx, deps(dir), ste)[0]).toBe(`smart-compaction ${VERSION}: on for anthropic/claude-haiku-5-5 (STE summary, reasoning removal).`);
+		const noSummary = envState("summary", "off", { cachedSummary: { mode: "off", offReason: "x", cache: 0, fallback: 0 } });
+		expect(runStatus(context(dir).ctx, deps(dir), noSummary)[0]).toBe(
+			`smart-compaction ${VERSION}: on for anthropic/claude-haiku-5-5 (summary off, context notes, compact_context, reasoning removal).`,
+		);
+	});
+
+	test("no model: line 1 says so", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const lines = runStatus(context(dir, { model: undefined }).ctx, deps(dir), onState());
+		expect(lines[0]).toBe(`smart-compaction ${VERSION}: on for no model selected (plain summary, context notes, compact_context, cached summary, reasoning removal).`);
+		expect(lines).toHaveLength(2);
+		expect(lines[1]).toBe("Threshold: no model selected. Run /smart-compaction apply to opt in to the 60% threshold.");
+	});
+
+	test("opt-in and no drift: the threshold of the policy", () => {
+		const dir = agentDir();
+		writeState(dir, OPT_IN);
+		expect(runStatus(context(dir).ctx, deps(dir), onState())[1]).toBe("Threshold: 600,000 tokens (60% of the window), smart-compaction policy.");
+	});
+
+	test("opt-in and drift, or a changed policy: the line says to run apply", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		writeState(dir, OPT_IN);
+		expect(runStatus(context(dir).ctx, deps(dir), onState())[1]).toBe("Threshold: 983,617 tokens. It differs from the policy: run /smart-compaction apply.");
+		const same = agentDir();
+		writeState(same, { ...OPT_IN, policy: { ...DEFAULT_POLICY, ceilingPercent: 55 } });
+		expect(runStatus(context(same).ctx, deps(same), onState())[1]).toBe("Threshold: 600,000 tokens. It differs from the policy: run /smart-compaction apply.");
+	});
+
+	test("another package: a third line", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const lines = runStatus(context(dir).ctx, deps(dir), onState({ otherPackages: ["npm:pi-cached-compaction"] }));
+		expect(lines).toHaveLength(3);
+		expect(lines[2]).toBe("Other packages may also change compaction: npm:pi-cached-compaction.");
+	});
+
+	test("details: each switch with its source, the opt-in line, and the other packages", () => {
+		const dir = agentDir();
+		const state = onState({ otherPackages: ["npm:x"] });
+		const fromFile = { ...state, switches: { ...state.switches, style: "ste" }, switchSources: { ...state.switchSources, style: "file" } } as ExtensionState;
+		const lines = runDetails(context(dir).ctx, deps(dir), fromFile);
+		expect(lines).toContain("Switches: summary: on (default), style: ste (file), trigger: on (default), reasoning: remove (default), cachedSummary: on (default).");
+		expect(lines).toContain("Opt-in: no. Run /smart-compaction apply to opt in.");
+		expect(lines).toContain("Other packages may also change compaction: npm:x.");
+		writeState(dir, OPT_IN);
+		expect(runDetails(context(dir).ctx, deps(dir), fromFile)).toContain("Opt-in: apply ran at 2026-12-05T10:00:00.000Z (version 0.1.0).");
+	});
+
+	test("the command: no argument and status give the short status; details gives the full list", async () => {
+		const pi = fakePi();
+		const dir = agentDir();
+		register(pi, { ...deps(dir), env: {} });
+		const { ctx, notes } = context(dir);
+		await pi.commands["smart-compaction"].handler("", ctx);
+		await pi.commands["smart-compaction"].handler("status", ctx);
+		await pi.commands["smart-compaction"].handler("details", ctx);
+		expect(notes[0].split("\n")).toHaveLength(2);
+		expect(notes[1]).toBe(notes[0]);
+		expect(notes[2]).toContain("Registry: 2 models");
+	});
 });
 
 test("the command: registered, and a bad argument gives the usage line", async () => {
@@ -260,7 +341,7 @@ test("the command waits for the load of the tool, so that the status never shows
 	const state = register(pi, { ...deps(dir), env: {}, loadPrepareCompaction });
 	expect(state.tool).toBe("loading");
 	const { ctx, notes } = context(dir);
-	await pi.commands["smart-compaction"].handler("status", ctx);
+	await pi.commands["smart-compaction"].handler("details", ctx);
 	expect(notes[0]).toContain("compact_context: on");
 	expect(notes[0]).not.toContain("loading");
 });
@@ -271,7 +352,7 @@ test("the command: the switches turn the context notes, the tool, and the reason
 	const env = { PI_SMART_COMPACTION_TRIGGER: "off", PI_SMART_COMPACTION_REASONING: "keep" };
 	register(pi, { ...deps(dir), env });
 	const { ctx, notes } = context(dir);
-	await pi.commands["smart-compaction"].handler("status", ctx);
+	await pi.commands["smart-compaction"].handler("details", ctx);
 	for (const line of [
 		"Reasoning removal: off (PI_SMART_COMPACTION_REASONING=keep).",
 		"Context notes: off (PI_SMART_COMPACTION_TRIGGER=off).",

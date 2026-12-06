@@ -31,7 +31,7 @@ test("package.json: pi package with peer host packages and no runtime dependenci
 });
 
 test("no old names, private references, or home paths in the shipped files", () => {
-	const bad = ["global-defaults", "GLOBAL_DEFAULTS", "Goal 9", ["/Us", "ers/"].join(""), "/opt/homebrew", "Homebrew", "communication-standard", "STE summary"];
+	const bad = ["global-defaults", "GLOBAL_DEFAULTS", "Goal 9", ["/Us", "ers/"].join(""), "/opt/homebrew", "Homebrew", "communication-standard", "STE summary failed", "STE summary hit"];
 	const found: string[] = [];
 	for (const [file, text] of shippedFiles()) {
 		for (const word of bad) if (text.includes(word)) found.push(`${file}: ${word}`);

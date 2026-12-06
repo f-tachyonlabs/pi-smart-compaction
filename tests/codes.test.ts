@@ -91,10 +91,12 @@ describe("user-facing warnings end with a fix line and a code", () => {
 });
 
 describe("runtime warnings of the extension end with a code", () => {
+	const { mkdtempSync, rmSync } = require("node:fs");
+	const { tmpdir } = require("node:os");
 	const { register } = require("../lib/extension.ts");
 	const { fakePi } = require("./fakes.ts");
 	const HAIKU = { provider: "anthropic", id: "claude-haiku-5-5", api: "anthropic-messages", contextWindow: 1_000_000, reasoning: true };
-	const setup = (over: { compact?: any; settings?: any } = {}) => {
+	const setup = (over: { compact?: any; settings?: any; agentDir?: string } = {}) => {
 		const pi = fakePi();
 		register(pi, {
 			compact: over.compact ?? (async () => ({ summary: "S", firstKeptEntryId: "e1", tokensBefore: 1 })),
@@ -104,7 +106,7 @@ describe("runtime warnings of the extension end with a code", () => {
 					over.settings ??
 					(() => ({ getCompactionSettings: () => ({ enabled: true, reserveTokens: 400_001, keepRecentTokens: 40_000 }), getRetrySettings: () => ({}) })),
 			},
-			getAgentDir: () => "/x/agent",
+			getAgentDir: () => over.agentDir ?? "/x/agent",
 			pkgDir: ROOT,
 			entryPath: join(ROOT, "extensions/smart-compaction.ts"),
 			env: {},
@@ -159,9 +161,14 @@ describe("runtime warnings of the extension end with a code", () => {
 		expect(notes[0][0]).toStartWith("smart-compaction: the reasoning removal failed: ");
 	});
 
-	test("compaction settings that do not load", async () => {
-		const { pi, ctx, notes } = setup({ settings: () => ({ getCompactionSettings: () => { throw new Error("bad json"); }, getRetrySettings: () => ({}) }) });
+	test("compaction settings that do not load, after the opt-in", async () => {
+		const { writeState } = require("../lib/state.ts");
+		const { DEFAULT_POLICY } = require("../lib/policy.ts");
+		const agentDir = mkdtempSync(join(tmpdir(), "sc-codes-"));
+		writeState(agentDir, { version: "0.1.0", time: "t", policy: DEFAULT_POLICY, changes: [] });
+		const { pi, ctx, notes } = setup({ agentDir, settings: () => ({ getCompactionSettings: () => { throw new Error("bad json"); }, getRetrySettings: () => ({}) }) });
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		expect(notes).toContainEqual([scText("SC_SETTINGS_LOAD", "the compaction settings do not load: bad json", CODES.SC_SETTINGS_LOAD.fix), "warning"]);
+		rmSync(agentDir, { recursive: true, force: true });
 	});
 });

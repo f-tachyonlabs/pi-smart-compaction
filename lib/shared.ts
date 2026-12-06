@@ -77,6 +77,8 @@ export interface ExtensionState {
 	toolLoad?: Promise<void>;
 	/** The state of the cached summary of compact_context. */
 	cachedSummary?: CachedSummaryState;
+	/** The sources of other extensions that may also change compaction (lib/guard.ts). Each session_start sets it. */
+	otherPackages?: string[];
 }
 
 /** The state and the counts of the cached summary in this session. */

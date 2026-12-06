@@ -12,7 +12,9 @@ import {
 	register,
 } from "../lib/extension.ts";
 import { summaryStatusLine } from "../lib/command.ts";
+import { DEFAULT_POLICY } from "../lib/policy.ts";
 import { SUMMARY_ENV } from "../lib/shared.ts";
+import { writeState } from "../lib/state.ts";
 import { CACHED_SUMMARY_FALLBACK, SUMMARY_PLAIN_FALLBACK, TRIGGER_FALLBACK, loadTexts, loadTriggerTexts } from "../lib/texts.ts";
 import { PI_AI, PI_PKG, fakePi } from "./fakes.ts";
 
@@ -114,7 +116,9 @@ const fakeSettings = (eff = { enabled: true, reserveTokens: 400_001, keepRecentT
 	}),
 });
 
-function setup(options: { compact?: (...args: any[]) => any; levels?: (model: any) => string[]; eff?: any; pkgDir?: string; env?: Record<string, string | undefined> } = {}) {
+function setup(
+	options: { compact?: (...args: any[]) => any; levels?: (model: any) => string[]; eff?: any; pkgDir?: string; env?: Record<string, string | undefined>; agentDir?: string } = {},
+) {
 	const pi = fakePi();
 	const calls: any[][] = [];
 	const compact =
@@ -127,7 +131,7 @@ function setup(options: { compact?: (...args: any[]) => any; levels?: (model: an
 		compact,
 		getSupportedThinkingLevels: options.levels ?? getSupportedThinkingLevels,
 		SettingsManager: fakeSettings(options.eff),
-		getAgentDir: () => "/x/agent",
+		getAgentDir: () => options.agentDir ?? "/x/agent",
 		pkgDir: options.pkgDir ?? PKG,
 		entryPath: join(PKG, "extensions/smart-compaction.ts"),
 		env: options.env ?? {},
@@ -550,9 +554,45 @@ describe("tree", () => {
 
 describe("warnings", () => {
 	const late = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
+	/** An agent dir with a state file: apply ran with this policy. */
+	const optedIn = (policy = DEFAULT_POLICY) => {
+		const d = tmpDir();
+		writeState(d, { version: "0.1.0", time: "2026-12-05T10:00:00.000Z", policy, changes: [] });
+		return d;
+	};
+
+	test("no opt-in (no state file): no drift warning (X2)", async () => {
+		const { pi } = setup({ eff: late });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
+		expect(notes).toEqual([]);
+	});
+
+	test("opt-in and a policy that changed after apply: one SC_POLICY_CHANGED warning in each session, and no SC_DRIFT", async () => {
+		const { pi } = setup({ eff: late, agentDir: optedIn({ ...DEFAULT_POLICY, ceilingPercent: 55 }) });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
+		expect(notes).toHaveLength(1);
+		expect(notes[0][0]).toBe("smart-compaction: the policy changed after the last apply.\nRun /smart-compaction apply. (SC_POLICY_CHANGED)");
+		expect(notes[0][1]).toBe("warning");
+		await pi.emit("session_start", { reason: "new" }, ctx);
+		expect(notes).toHaveLength(2);
+	});
+
+	test("a state file that is not valid: one SC_STATE_FILE warning, and no drift warning", async () => {
+		const d = tmpDir();
+		writeFileSync(join(d, "smart-compaction-state.json"), "{ nope");
+		const { pi } = setup({ eff: late, agentDir: d });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(notes).toHaveLength(1);
+		expect(notes[0][0]).toEndWith("(SC_STATE_FILE)");
+	});
 
 	test("drift: one time for each model, also across model_select events", async () => {
-		const { pi } = setup({ eff: late });
+		const { pi } = setup({ eff: late, agentDir: optedIn() });
 		const { ctx, notes } = fakeCtx();
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		await pi.emit("model_select", { model: HAIKU }, ctx);
@@ -563,18 +603,18 @@ describe("warnings", () => {
 	});
 
 	test("model_select uses the model of the event", async () => {
-		const { pi } = setup({ eff: late });
+		const { pi } = setup({ eff: late, agentDir: optedIn() });
 		const { ctx, notes } = fakeCtx({ model: undefined });
 		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
 		expect(notes[0][0]).toContain("anthropic/other");
 	});
 
 	test("no UI → no warning; no model → no crash and no warning", async () => {
-		const quiet = setup({ eff: late });
+		const quiet = setup({ eff: late, agentDir: optedIn() });
 		const headless = fakeCtx({ hasUI: false });
 		await quiet.pi.emit("session_start", { reason: "startup" }, headless.ctx);
 		expect(headless.notes).toEqual([]);
-		const none = setup({ eff: late });
+		const none = setup({ eff: late, agentDir: optedIn() });
 		const empty = fakeCtx({ model: undefined });
 		await none.pi.emit("session_start", { reason: "startup" }, empty.ctx);
 		expect(empty.notes).toEqual([]);
@@ -585,6 +625,20 @@ describe("warnings", () => {
 		const { ctx, notes } = fakeCtx();
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		expect(notes).toEqual([]);
+	});
+
+	test("session_start records the other compaction packages; a throw gives an empty list", async () => {
+		const { pi, state } = setup();
+		const { ctx } = fakeCtx();
+		(pi as any).getCommands = () => [{ name: "cached-compaction", source: "extension", sourceInfo: { path: "/x/c.ts", source: "npm:pi-cached-compaction" } }];
+		(pi as any).getAllTools = () => [{ name: "compact_context", sourceInfo: { path: join(PKG, "extensions/smart-compaction.ts"), source: "local" } }];
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(state.otherPackages).toEqual(["npm:pi-cached-compaction"]);
+		(pi as any).getCommands = () => {
+			throw new Error("not ready");
+		};
+		await pi.emit("session_start", { reason: "reload" }, ctx);
+		expect(state.otherPackages).toEqual([]);
 	});
 
 	test("load errors show one time", async () => {

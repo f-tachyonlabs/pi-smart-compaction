@@ -22,14 +22,15 @@ import {
 	applyChanges,
 	changeLines,
 	countChanges,
+	jsonEqual,
 	mergeCompaction,
 	parseSettings,
 	writeChangeFile,
 	writeSettingsChecked,
 } from "./settings-file.ts";
 import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
-import { deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
-import { switchReason } from "./switches.ts";
+import { type OptInState, deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
+import { type SwitchName, switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
 
@@ -301,14 +302,85 @@ export function cachedSummaryStatusLine(state: ExtensionState): string {
 	return `Cached summary: on (anthropic models with a cache price only). This session: ${fmt(cs.cache)} from the cache, ${fmt(cs.fallback)} ${cs.fallback === 1 ? "fallback" : "fallbacks"} to the pi summary.${last}`;
 }
 
+/** The words of the parts that are on, for line 1 of the short status. */
+function partsOn(state: ExtensionState): string[] {
+	const s = state.switches;
+	const parts = [s.summary === "off" ? "summary off" : s.style === "ste" ? "STE summary" : "plain summary"];
+	if (s.trigger !== "off") parts.push("context notes");
+	if (state.tool !== "off" && s.trigger !== "off") parts.push("compact_context");
+	if (state.cachedSummary?.mode !== "off") parts.push("cached summary");
+	if (s.reasoning !== "keep") parts.push("reasoning removal");
+	return parts;
+}
+
 /**
- * The status lines: version, summary instructions, reasoning removal, the active model, context notes,
- * the compact_context tool, the cached summary, and registry drift.
+ * The short status, 2 or 3 lines: what is on for the current model; the threshold and the opt-in state; and the other
+ * packages that may also change compaction.
  */
 export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[] {
+	const model = ctx.model;
+	const hasModel = model && isValidWindow(model.contextWindow);
+	const key = hasModel ? `${model.provider}/${model.id}` : "no model selected";
+	const lines = [`${PACKAGE_ID} ${packageVersion(deps)}: on for ${key} (${partsOn(state).join(", ")}).`];
+	const record = readStateChecked(deps.getAgentDir());
+	const optInHint = `Run /smart-compaction apply to opt in to the ${state.policy.ceilingPercent}% threshold.`;
+	let start: number | undefined;
+	let enabled = true;
+	if (hasModel) {
+		try {
+			const effective = deps.SettingsManager.create(ctx.cwd, deps.getAgentDir(), { projectTrusted: ctx.isProjectTrusted?.() === true }).getCompactionSettings(model);
+			start = compactionStart(model.contextWindow, effective.reserveTokens);
+			enabled = effective.enabled;
+		} catch (err) {
+			lines.push(`Threshold: unknown, the compaction settings do not load (${(err as Error).message}).`);
+			return [...lines, ...otherPackagesLines(state)];
+		}
+	}
+	if (record.error) lines.push(`Threshold: unknown opt-in, the state file is not valid. Run /smart-compaction details.`);
+	else if (start === undefined) lines.push(`Threshold: no model selected.${record.state ? "" : ` ${optInHint}`}`);
+	else if (!record.state) lines.push(`Threshold: pi default, ${fmt(start)} tokens. ${optInHint}`);
+	else {
+		const wanted = modelValues(model.contextWindow, state.policy).threshold;
+		const same = enabled && start === wanted && jsonEqual(record.state.policy, state.policy);
+		lines.push(
+			same
+				? `Threshold: ${fmt(start)} tokens (${percentOf(start, model.contextWindow)}% of the window), smart-compaction policy.`
+				: `Threshold: ${fmt(start)} tokens. It differs from the policy: run /smart-compaction apply.`,
+		);
+	}
+	return [...lines, ...otherPackagesLines(state)];
+}
+
+/** The hint line about other packages, or nothing. */
+const otherPackagesLines = (state: ExtensionState) =>
+	state.otherPackages && state.otherPackages.length > 0 ? [`Other packages may also change compaction: ${state.otherPackages.join(", ")}.`] : [];
+
+/** The line of the switches, each with its source. */
+function switchesLine(state: ExtensionState): string {
+	const names: SwitchName[] = ["summary", "style", "trigger", "reasoning", "cachedSummary"];
+	return `Switches: ${names.map((name) => `${name}: ${state.switches[name]} (${state.switchSources[name]})`).join(", ")}.`;
+}
+
+/** The opt-in line of details. */
+function optInLine(record: { state?: OptInState; error?: { message: string } }): string {
+	if (record.error) return `Opt-in: the state file is not valid. ${record.error.message}`;
+	if (!record.state) return "Opt-in: no. Run /smart-compaction apply to opt in.";
+	return `Opt-in: apply ran at ${record.state.time} (version ${record.state.version}).`;
+}
+
+/**
+ * The full status lines: version, switches, opt-in, summary instructions, reasoning removal, the active model, context notes,
+ * the compact_context tool, the cached summary, registry drift, and the other packages.
+ */
+export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[] {
 	const policy = state.policy;
-	const version = readJson(join(deps.pkgDir, "package.json")).version ?? "?";
-	const lines = [`${PACKAGE_ID} ${version}`, summaryStatusLine(state), reasoningStatusLine(state)];
+	const lines = [
+		`${PACKAGE_ID} ${packageVersion(deps)}`,
+		switchesLine(state),
+		optInLine(readStateChecked(deps.getAgentDir())),
+		summaryStatusLine(state),
+		reasoningStatusLine(state),
+	];
 	let settings: ReturnType<Deps["SettingsManager"]["create"]>;
 	try {
 		settings = deps.SettingsManager.create(ctx.cwd, deps.getAgentDir(), { projectTrusted: ctx.isProjectTrusted?.() === true });
@@ -339,17 +411,17 @@ export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[]
 		const effective = settings.getCompactionSettings(m);
 		if (!effective.enabled || compactionStart(m.contextWindow, effective.reserveTokens) !== modelValues(m.contextWindow, policy).threshold) drift++;
 	}
-	lines.push(`Registry: ${fmt(models.length)} models, ${fmt(drift)} with drift.`);
+	lines.push(`Registry: ${fmt(models.length)} models, ${fmt(drift)} with drift.`, ...otherPackagesLines(state));
 	return lines;
 }
 
 /** The handler of /smart-compaction. */
 export async function runCommand(args: string, ctx: any, deps: Deps, state: ExtensionState): Promise<void> {
 	const [sub = ""] = args.trim().split(/\s+/).filter(Boolean);
-	if (sub === "" || sub === "status") {
+	if (sub === "" || sub === "status" || sub === "details") {
 		// Wait for the load of the tool, so that the status never shows "loading". The load never rejects.
 		await state.toolLoad;
-		return report(ctx, deps, runStatus(ctx, deps, state));
+		return report(ctx, deps, sub === "details" ? runDetails(ctx, deps, state) : runStatus(ctx, deps, state));
 	}
 	const rest = args.trim().split(/\s+/).filter(Boolean).slice(1);
 	const flagsOk = rest.every((arg) => arg === "--yes");

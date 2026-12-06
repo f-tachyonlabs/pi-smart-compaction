@@ -11,9 +11,12 @@ import {
 	policyWarnings,
 	summaryWordLimit,
 } from "./policy.ts";
+import { otherCompactionPackages } from "./guard.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
 import { type Deps, type ExtensionState, type Marker, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
+import { jsonEqual } from "./settings-file.ts";
+import { readStateChecked } from "./state.ts";
 import { loadUserConfig, switchReason } from "./switches.ts";
 import { loadTexts, loadTriggerTexts } from "./texts.ts";
 import { registerTrigger } from "./trigger.ts";
@@ -46,6 +49,8 @@ export function register(pi: any, deps: Deps): ExtensionState {
 	const state: ExtensionState = { switches, switchSources: sources, policy, reasoning: newReasoningCounts() };
 	const warnedModels = new Set<string>();
 	let errorsShown = false;
+	/** The opt-in state of this session: read at the first model check. "none" means no state file. */
+	let optIn: "none" | "policy-changed" | "on" | undefined;
 	/** The keys of the warnings that warnOnce showed in this session. */
 	const warnedKeys = new Set<string>();
 
@@ -59,7 +64,14 @@ export function register(pi: any, deps: Deps): ExtensionState {
 	// This handler comes first, so that a new session starts with new warnings and new counts.
 	pi.on("session_start", () => {
 		warnedKeys.clear();
+		optIn = undefined;
 		state.reasoning = newReasoningCounts();
+		// The other extensions that may also change compaction. The lists of pi are complete after the load of all extensions.
+		try {
+			state.otherPackages = otherCompactionPackages(pi.getCommands?.() ?? [], pi.getAllTools?.() ?? [], deps.entryPath);
+		} catch {
+			state.otherPackages = [];
+		}
 	});
 
 	// Remove the old reasoning from each Anthropic request. The reasoning switch "keep" turns it off.
@@ -182,12 +194,31 @@ export function register(pi: any, deps: Deps): ExtensionState {
 		};
 	});
 
+	/**
+	 * Read the opt-in state one time in each session. Without a state file, there are no drift warnings (the user did not opt in).
+	 * A state file that is not valid, or a policy that changed after apply, gives one warning and no drift warnings.
+	 */
+	const readOptIn = (ctx: any) => {
+		if (optIn) return optIn;
+		const record = readStateChecked(deps.getAgentDir());
+		if (record.error) {
+			warnOnce(ctx, "state-file", record.error.message);
+			optIn = "none";
+		} else if (!record.state) optIn = "none";
+		else if (!jsonEqual(record.state.policy, policy)) {
+			warnOnce(ctx, "policy-changed", scText("SC_POLICY_CHANGED", "the policy changed after the last apply.", CODES.SC_POLICY_CHANGED.fix));
+			optIn = "policy-changed";
+		} else optIn = "on";
+		return optIn;
+	};
+
 	const checkModel = (model: any, ctx: any) => {
 		if (!ctx.hasUI) return;
 		if (!errorsShown) {
 			errorsShown = true;
 			for (const error of loadErrors) ctx.ui.notify(error, "warning");
 		}
+		if (readOptIn(ctx) !== "on") return;
 		if (!model || isVirtualModel(model) || !isValidWindow(model.contextWindow)) return;
 		const key = `${model.provider}/${model.id}`;
 		if (warnedModels.has(key)) return;
