@@ -5,7 +5,7 @@ Better compaction for the [pi](https://github.com/earendil-works/pi) coding agen
 ## Quick start
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.2
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.3
 /reload
 /smart-compaction
 ```
@@ -56,7 +56,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 
 <!-- sample: status -->
 ```
-smart-compaction 0.1.2: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+smart-compaction 0.1.3: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
 ```
 
@@ -257,6 +257,7 @@ Each warning and each stop of the package ends with a code. The last line gives 
 - Node.js 22.19 or later (the requirement of pi).
 - The `compact_context` tool imports `prepareCompaction` from `dist/core/compaction/compaction.js` of the installed pi. This file is not a public API of pi. If a new pi moves or changes it, the tool gives `SC_TOOL_NOT_AVAILABLE`, and pi still compacts at its threshold. The other parts do not use this file.
 - The cached summary copies two small functions of pi (`computeFileLists` and `formatFileOperations`, MIT). A test compares the copies with the installed pi.
+- The cached summary request does not go through the `before_provider_request` hooks of other extensions. The pi summary request does not go through them either. The cached request sends the last agent request again, as it was when this package saw it, with the full results of the last tool step. Thus an extension that loads after this package and changes or removes content of requests (for example, a redaction extension) does not change this request. If you use such an extension, set `PI_SMART_COMPACTION_CACHED_SUMMARY=off`.
 
 ## Other compaction packages
 
@@ -273,13 +274,17 @@ Do not install two packages that register the `compact_context` tool:
 
 ## Upgrade
 
-The install line has a version tag, for example `@v0.1.2`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+The install line has a version tag, for example `@v0.1.3`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v<new version>
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.3
 ```
 
-pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What changes for you" in [CHANGELOG.md](CHANGELOG.md). If the policy changed and you opted in, run `/smart-compaction apply` again.
+pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What changes for you" in [CHANGELOG.md](CHANGELOG.md). If you ran `apply` with 0.1.2 or earlier, or if the policy changed and you opted in, run this in pi:
+
+```
+/smart-compaction apply
+```
 
 ## Uninstall
 

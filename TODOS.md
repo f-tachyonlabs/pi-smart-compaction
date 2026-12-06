@@ -14,3 +14,10 @@
 - **What:** Update the commit hashes of the GitHub Actions in `.github/workflows/` when a new version of an action has a fix. A Dependabot configuration for `github-actions` can open these pull requests.
 - **Why:** 0.1.2 pins each action to a full commit hash. A pin does not get the fixes of new versions.
 - **Context:** The comment after each hash gives the version. `tests/workflows.test.ts` checks the format.
+
+## A TypeScript type check in CI
+
+- **What:** Add a CI step that runs a type check of `lib/`, `extensions/`, and `tests/` (for example `bunx tsc --noEmit` with a `tsconfig.json`).
+- **Why:** bun runs TypeScript without a type check. A wrong type in a rarely used path shows only at run time.
+- **Cons:** pi's types change between versions; the check can fail on a new pi without a real defect.
+- **Context:** 0.1.3 pins `@types/bun` to an exact version, which a type check needs.

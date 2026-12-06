@@ -2,6 +2,51 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
+## 0.1.3 (2026-12-06)
+
+### What changes for you
+
+- Install the new tag, then run `/reload`. pi replaces the old entry:
+
+  ```
+  pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.3
+  ```
+
+- If you ran `apply` with 0.1.1 or 0.1.2, run it again in each agent folder where you ran it:
+
+  ```
+  /smart-compaction apply
+  ```
+
+  The earlier versions also wrote top-level `reserveTokens` and `keepRecentTokens`. A model that is not in the pi model list then got a wrong threshold. For example, a model with a 32,768-token window compacted at 0 tokens. `apply` now puts back the top-level values that you had before (if you did not change them since), and writes both values as an override for each model. `reset` still puts back all values that you had before the first `apply`. Until you run `apply`, the status and one warning in each session show `SC_APPLY_AGAIN`.
+- A script that runs `apply` or `reset` in print mode without `--yes` now gets exit code 1, and the text goes to stderr. Before, the exit code was 0. "Up to date" and `SC_NO_STATE` still give exit code 0.
+- `ceilingPercent` and `maxPercent` must now be from 10 to 100, and `ceilingPercent` must not be above `maxPercent`. A bad value of one of these keys gets the package value; the other keys of the file still apply.
+
+### Fixed
+
+- `apply` writes no top-level values, so a model that is not in the pi model list keeps your value or the pi default.
+- The cached summary of `compact_context` skips the cached request when the last agent request had no cache marker, or when the thinking budget leaves less than 1,024 tokens for the reply. Then pi writes the summary.
+- An error in the result line after a compaction no longer drops the summary.
+- The last context note gives the "last note" text also when the threshold or the floor removes the higher notes. A token count that is not a number gives no note.
+- In print mode, `apply` and `reset` without `--yes` change nothing, also when only the state file would change.
+- `apply` writes the state file, and `reset` deletes it, under the lock of `settings.json`. Two `apply` runs at the same time keep each undo record.
+- `reset` reports `SC_STATE_DELETE` when it cannot delete the state file after the write.
+- The status says `SC_COMPACTION_OFF` when automatic compaction is off, and names `compact_context` and the cached summary only when the tool is available.
+- `details` continues when the settings of one model do not load, and counts these models.
+- With the trigger off, another package's `compact_context` no longer makes this package passive.
+- A new session shows the drift warnings and the load errors again.
+- `pi-compaction-measure`: a path that does not exist gives a warning; a file that two paths name counts one time; a date that the calendar does not have is a usage error; a `read` call without a path is not a lost path; a tool result without an id matches no call; a compaction at the end of a session is not in "No re-reads", and a group with no window shows `-` for both re-read columns.
+- `scripts/load-check.sh` runs on bash 3.2 (macOS) without `timeout`.
+
+### Changed
+
+- The release workflow runs CI first, makes a draft release, and publishes it only after each archive is uploaded.
+- A tag push does not start the CI workflow two times.
+- CI also tests `pi-compaction-measure` with Rust 1.85, the lowest version that `measure/Cargo.toml` accepts.
+- `@types/bun` has an exact version.
+- The `cargo install` command in the docs uses `--tag v0.1.3 --locked`.
+- The README states in Compatibility that the cached summary request does not go through the provider hooks of other extensions, as the pi summary request.
+
 ## 0.1.2 (2026-12-06)
 
 ### What changes for you
