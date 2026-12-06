@@ -75,12 +75,26 @@ pub struct ToolCallValues {
     pub result: String,
 }
 
-/// The tool results by toolCallId. A later result with the same id replaces an earlier one.
-fn results_by_id(recs: &[Rec]) -> HashMap<Option<&str>, &ToolResult> {
+/// The tool results by toolCallId. A later result with the same id replaces an earlier one. A result without an id (or with
+/// an empty id) matches no call, so it is not in the map.
+fn results_by_id(recs: &[Rec]) -> HashMap<&str, &ToolResult> {
     recs.iter()
         .filter_map(|r| r.tool_result.as_ref())
-        .map(|t| (t.tool_call_id.as_deref(), t))
+        .filter_map(|t| {
+            t.tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| (id, t))
+        })
         .collect()
+}
+
+/// The result of a call id. A call without an id has no result.
+fn result_of<'a>(
+    results: &HashMap<&str, &'a ToolResult>,
+    id: Option<&str>,
+) -> Option<&'a ToolResult> {
+    id.and_then(|id| results.get(id).copied())
 }
 
 /// The values of each compact_context call.
@@ -89,7 +103,7 @@ pub fn tool_call_values(recs: &[Rec]) -> Vec<ToolCallValues> {
     let mut out = Vec::new();
     for rec in recs.iter().filter(|r| r.is_assistant()) {
         for call in rec.tool_calls.iter().filter(|c| c.name == COMPACT_TOOL) {
-            let result = match results.get(&call.id.as_deref()) {
+            let result = match result_of(&results, call.id.as_deref()) {
                 None => "no result".to_owned(),
                 Some(r) if r.is_error => format!("error: {}", r.text.as_deref().unwrap_or("")),
                 Some(_) => "planned".to_owned(),
@@ -144,14 +158,14 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
         .map(|(i, _)| i)
         .collect();
 
-    // (entry index, path, call id) for each read call in recs[start..end].
-    let reads = |start: usize, end: usize| -> Vec<(Option<&str>, Option<&str>)> {
+    // (path, call id) for each read call with a path in recs[start..end]. A read call without a path is not a lost path.
+    let reads = |start: usize, end: usize| -> Vec<(&str, Option<&str>)> {
         recs.iter()
             .take(end)
             .skip(start)
             .filter(|r| r.is_assistant())
             .flat_map(|r| r.tool_calls.iter().filter(|c| c.name == "read"))
-            .map(|c| (c.path.as_deref(), c.id.as_deref()))
+            .filter_map(|c| c.path.as_deref().map(|p| (p, c.id.as_deref())))
             .collect()
     };
 
@@ -173,7 +187,7 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
                     .tool_calls
                     .iter()
                     .filter(|c| c.name == COMPACT_TOOL)
-                    .any(|c| results.get(&c.id.as_deref()).is_some_and(|r| !r.is_error));
+                    .any(|c| result_of(&results, c.id.as_deref()).is_some_and(|r| !r.is_error));
                 return if planned { "tool" } else { "pi" };
             }
         }
@@ -212,13 +226,12 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
             .as_deref()
             .and_then(|id| ids.get(id).copied())
             .unwrap_or(index);
-        let before_kept: HashSet<Option<&str>> = reads(previous_kept, kept)
+        let before_kept: HashSet<&str> = reads(previous_kept, kept)
             .into_iter()
             .map(|(p, _)| p)
             .collect();
-        let in_kept: HashSet<Option<&str>> =
-            reads(kept, index).into_iter().map(|(p, _)| p).collect();
-        let lost: HashSet<Option<&str>> = before_kept.difference(&in_kept).copied().collect();
+        let in_kept: HashSet<&str> = reads(kept, index).into_iter().map(|(p, _)| p).collect();
+        let lost: HashSet<&str> = before_kept.difference(&in_kept).copied().collect();
 
         let (mut window_end, mut seen) = (index + 1, 0);
         while window_end < next_index && seen < WINDOW {
@@ -227,13 +240,13 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
             }
             window_end += 1;
         }
-        let again: Vec<(Option<&str>, Option<&str>)> = reads(index + 1, window_end)
+        let again: Vec<(&str, Option<&str>)> = reads(index + 1, window_end)
             .into_iter()
             .filter(|(p, _)| lost.contains(p))
             .collect();
         let reread_chars: usize = again
             .iter()
-            .filter_map(|(_, id)| results.get(id))
+            .filter_map(|(_, id)| result_of(&results, *id))
             .map(|r| r.text_len)
             .sum();
 

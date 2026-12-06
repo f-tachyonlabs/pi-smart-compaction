@@ -3,6 +3,7 @@
 //! The tool reads local files only. It makes no network request, and it prints no summary text.
 //! File paths appear only in the --json output and in the header line (the folder only, with the home folder as "~").
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -36,7 +37,17 @@ struct Args {
     paths: Vec<PathBuf>,
 }
 
-/// Accept only a date of the form YYYY-MM-DD.
+/// The days of a month of the Gregorian calendar. A leap year divides by 4, except a year that divides by 100 and not by 400.
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Accept only a date of the form YYYY-MM-DD that the calendar has.
 fn parse_date(value: &str) -> Result<String, String> {
     let ok = value.len() == 10
         && value.char_indices().all(|(i, c)| {
@@ -46,8 +57,12 @@ fn parse_date(value: &str) -> Result<String, String> {
                 c.is_ascii_digit()
             }
         })
-        && (1..=12).contains(&value[5..7].parse::<u32>().unwrap_or(0))
-        && (1..=31).contains(&value[8..10].parse::<u32>().unwrap_or(0));
+        && {
+            let year = value[..4].parse::<u32>().unwrap_or(0);
+            let month = value[5..7].parse::<u32>().unwrap_or(0);
+            let day = value[8..10].parse::<u32>().unwrap_or(0);
+            (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
+        };
     if ok {
         Ok(value.to_owned())
     } else {
@@ -119,17 +134,24 @@ fn collect_folder(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// The session files of the given paths. A file is used as it is; a folder is searched.
-fn collect(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+/// The session files of the given paths. A file is used as it is; a folder is searched. A file that two paths name counts
+/// one time (the same canonical path). A path that does not exist gives a warning.
+fn collect(paths: &[PathBuf], warn: impl Fn(String)) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for path in paths {
         if path.is_dir() {
-            collect_folder(path, &mut files);
+            collect_folder(path, &mut found);
         } else if path.is_file() {
-            files.push(path.clone());
+            found.push(path.clone());
+        } else if fs::symlink_metadata(path).is_err() {
+            warn(format!("{}: no such file or folder.", path.display()));
         }
     }
-    files
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter(|file| seen.insert(fs::canonicalize(file).unwrap_or_else(|_| file.clone())))
+        .collect()
 }
 
 /// True when the two paths name the same folder.
@@ -203,7 +225,7 @@ fn main() -> ExitCode {
         (vec![folder], label)
     };
 
-    let files = collect(&inputs);
+    let files = collect(&inputs, stderr);
     if files.is_empty() {
         let searched: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
         stderr(format!("no session files in {}.", searched.join(", ")));

@@ -155,3 +155,100 @@ fn the_token_count_of_a_note() {
     assert_eq!(note_tokens("the context has 1,000 words"), None);
     assert_eq!(note_tokens("no number"), None);
 }
+
+mod built {
+    use pi_compaction_measure::compaction::{compaction_values, tool_call_values};
+    use pi_compaction_measure::reader::{CompactionRec, Rec, ToolCall, ToolResult, Usage};
+
+    fn assistant(id: &str, calls: Vec<ToolCall>) -> Rec {
+        Rec {
+            entry_type: "message".to_owned(),
+            id: Some(id.to_owned()),
+            role: Some("assistant".to_owned()),
+            stop_reason: Some("toolUse".to_owned()),
+            usage: Some(Usage::default()),
+            tool_calls: calls,
+            ..Rec::default()
+        }
+    }
+
+    fn result(id: Option<&str>, chars: usize) -> Rec {
+        Rec {
+            entry_type: "message".to_owned(),
+            role: Some("toolResult".to_owned()),
+            tool_result: Some(ToolResult {
+                tool_call_id: id.map(str::to_owned),
+                text_len: chars,
+                ..ToolResult::default()
+            }),
+            ..Rec::default()
+        }
+    }
+
+    fn read(id: Option<&str>, path: Option<&str>) -> ToolCall {
+        ToolCall {
+            id: id.map(str::to_owned),
+            name: "read".to_owned(),
+            path: path.map(str::to_owned),
+            keep: None,
+        }
+    }
+
+    fn compaction(kept: &str) -> Rec {
+        Rec {
+            entry_type: "compaction".to_owned(),
+            id: Some("k".to_owned()),
+            compaction: Some(CompactionRec {
+                first_kept_entry_id: Some(kept.to_owned()),
+                ..CompactionRec::default()
+            }),
+            ..Rec::default()
+        }
+    }
+
+    #[test]
+    fn a_read_call_without_a_path_is_not_a_lost_path() {
+        let recs = vec![
+            assistant("a1", vec![read(Some("r1"), None)]),
+            result(Some("r1"), 400),
+            assistant("a2", vec![]),
+            compaction("a2"),
+            assistant("a3", vec![read(Some("r2"), None)]),
+            result(Some("r2"), 400),
+        ];
+        let c = &compaction_values(&recs)[0];
+        assert_eq!(c.lost, 0);
+        assert_eq!(
+            (c.rereads.calls, c.rereads.paths, c.rereads.tokens),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_tool_result_without_an_id_matches_no_call() {
+        let compact = ToolCall {
+            id: None,
+            name: "compact_context".to_owned(),
+            path: None,
+            keep: Some("k".to_owned()),
+        };
+        let recs = vec![
+            assistant("a1", vec![compact]),
+            result(None, 10),
+            compaction("a1"),
+        ];
+        assert_eq!(tool_call_values(&recs)[0].result, "no result");
+        assert_eq!(compaction_values(&recs)[0].source, "pi");
+        // A re-read without an id gets no result text: 0 tokens.
+        let recs = vec![
+            assistant("a1", vec![read(Some("r1"), Some("/f"))]),
+            result(Some("r1"), 400),
+            assistant("a2", vec![]),
+            compaction("a2"),
+            assistant("a3", vec![read(None, Some("/f"))]),
+            result(None, 800),
+        ];
+        let c = &compaction_values(&recs)[0];
+        assert_eq!((c.lost, c.rereads.calls, c.rereads.tokens), (1, 1, 0));
+    }
+}

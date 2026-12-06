@@ -310,3 +310,46 @@ fn when_no_file_can_be_read_the_exit_code_is_2() {
     assert!(err.contains("(SC_MEASURE_NO_SESSIONS)"), "{err}");
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn a_path_that_does_not_exist_gives_a_warning_and_the_other_paths_count() {
+    let [main, _] = main_and_limit();
+    let alone = run(&[&main], &[]);
+    let out = run(&[&main, "/no/such/path"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("/no/such/path: no such file or folder"),
+        "{stderr}"
+    );
+    assert_eq!(text(&out.stdout), text(&alone.stdout));
+    // No path gives a session file: the old exit code 2 and the code.
+    let none = run(&["/no/such/path"], &[]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(text(&none.stderr).contains("(SC_MEASURE_NO_SESSIONS)"));
+}
+
+#[test]
+fn a_session_file_that_two_arguments_name_counts_one_time() {
+    let folder = fixtures().to_string_lossy().into_owned();
+    let main = fixtures().join("main.jsonl").to_string_lossy().into_owned();
+    let once = run(&[&folder], &[]);
+    let twice = run(&[&folder, &main], &[]);
+    assert_eq!(twice.status.code(), Some(0));
+    assert_eq!(text(&twice.stdout), text(&once.stdout));
+    let json = run(&["--json", &main, &main], &[]);
+    assert_eq!(text(&json.stdout).lines().count(), 1);
+}
+
+#[test]
+fn a_date_that_the_calendar_does_not_have_is_a_usage_error() {
+    let [main, _] = main_and_limit();
+    for date in ["2026-02-31", "2026-02-29", "2100-02-29", "2026-04-31"] {
+        let out = run(&["--since", date, &main], &[]);
+        assert_eq!(out.status.code(), Some(2), "{date}");
+    }
+    for date in ["2028-02-29", "2000-02-29"] {
+        let out = run(&["--since", date, &main], &[]);
+        assert_eq!(out.status.code(), Some(0), "{date}");
+    }
+}

@@ -59,8 +59,12 @@ pub fn table(groups: &[GroupValues], header: &str) -> String {
                 thousands(g.mean_tokens_before.round() as u64),
                 g.mean_reduction
                     .map_or("-".to_owned(), |r| format!("{r:.2}")),
-                format!("{:.2}", g.rereads_per_100),
-                format!("{}%", (g.zero_reread_share * 100.0).round() as u64),
+                // Without a window, no re-read could occur: both re-read columns show "-".
+                g.zero_reread_share
+                    .map_or("-".to_owned(), |_| format!("{:.2}", g.rereads_per_100)),
+                g.zero_reread_share.map_or("-".to_owned(), |s| {
+                    format!("{}%", (s * 100.0).round() as u64)
+                }),
                 format!("${:.2}", g.mean_summary_cost),
             ]
         })

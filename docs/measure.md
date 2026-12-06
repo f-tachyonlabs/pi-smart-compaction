@@ -22,9 +22,9 @@ pi-compaction-measure [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH..
 
 | Option | Effect |
 |---|---|
-| `PATH...` | Session files, or folders. The tool searches each folder and its subfolders for `*.jsonl` files. |
+| `PATH...` | Session files, or folders. The tool searches each folder and its subfolders for `*.jsonl` files. A file that two paths name counts one time. A path that does not exist gives a warning on stderr, and the other paths count. |
 | `--json` | One JSON object for each session file, one on each line, and no table. |
-| `--since YYYY-MM-DD` | Use only the compactions on this day or later (UTC). |
+| `--since YYYY-MM-DD` | Use only the compactions on this day or later (UTC). A date that the calendar does not have (for example `2026-02-30`) is a usage error, exit code 2. |
 | `--until YYYY-MM-DD` | Use only the compactions on this day or earlier (UTC). |
 | `--help`, `--version` | Show the help or the version. |
 
@@ -56,11 +56,11 @@ The tool also counts the data of `global-defaults`, an earlier private version o
 | Median words | The median of the summary words, without the file lists that pi appends. For an even count, it is the mean of the two middle values. |
 | Mean tokens before | The mean of `tokensBefore`. |
 | Mean reduction | The mean of `tokensBefore` divided by the context of the first good request after the compaction. `-` when no compaction of the group has a request after it. |
-| Re-reads per 100 | The `read` calls of a lost path in the window after the compaction, for each 100 assistant messages of the window. See below. |
-| No re-reads | The share of the compactions with 0 re-reads. |
+| Re-reads per 100 | The `read` calls of a lost path in the window after the compaction, for each 100 assistant messages of the window. See below. `-` when no compaction of the group has a window. |
+| No re-reads | The share of the compactions with 0 re-reads, over the compactions with a window of 1 or more assistant messages. A compaction at the end of a session has no window, so it does not count. `-` when no compaction of the group has a window. |
 | Mean summary cost | The mean of the cost of the summary request (the usage of the compaction entry). |
 
-**Lost path.** A path that a `read` call read after the previous compaction, but not in the messages that the compaction kept. The summary must keep the important facts of a lost path, else the model reads the file again.
+**Lost path.** A path that a `read` call read after the previous compaction, but not in the messages that the compaction kept. A `read` call without a path is not a lost path. A tool result without an id matches no call. The summary must keep the important facts of a lost path, else the model reads the file again.
 
 **Window.** The 40 assistant messages after the compaction, or fewer when the next compaction or the end of the file comes first.
 

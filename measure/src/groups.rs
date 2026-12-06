@@ -45,8 +45,9 @@ pub struct GroupValues {
     /// The mean over the compactions with a reduction. None when no compaction has one.
     pub mean_reduction: Option<f64>,
     pub rereads_per_100: f64,
-    /// The share (0 to 1) of the compactions with 0 re-reads.
-    pub zero_reread_share: f64,
+    /// The share (0 to 1) of the compactions with 0 re-reads, over the compactions with a window of 1 or more assistant
+    /// messages. None when no compaction of the group has such a window.
+    pub zero_reread_share: Option<f64>,
     pub mean_summary_cost: f64,
 }
 
@@ -112,6 +113,9 @@ pub fn group_values(items: &[(usize, &CompactionValues)]) -> Vec<GroupValues> {
             let costs: Vec<f64> = members.iter().map(|(_, c)| c.summary.cost).collect();
             let calls: usize = members.iter().map(|(_, c)| c.rereads.calls).sum();
             let window: usize = members.iter().map(|(_, c)| c.window).sum();
+            // A compaction at the end of a session has no window: no request could read a file again.
+            let measured: Vec<&&(usize, &CompactionValues)> =
+                members.iter().filter(|(_, c)| c.window > 0).collect();
             GroupValues {
                 sessions: members
                     .iter()
@@ -122,9 +126,13 @@ pub fn group_values(items: &[(usize, &CompactionValues)]) -> Vec<GroupValues> {
                 mean_tokens_before: mean(&before).unwrap_or(0.0),
                 mean_reduction: mean(&reductions),
                 rereads_per_100: rereads_per_100(calls, window),
-                zero_reread_share: members.iter().filter(|(_, c)| c.rereads.calls == 0).count()
-                    as f64
-                    / count as f64,
+                zero_reread_share: (!measured.is_empty()).then(|| {
+                    measured
+                        .iter()
+                        .filter(|(_, c)| c.rereads.calls == 0)
+                        .count() as f64
+                        / measured.len() as f64
+                }),
                 mean_summary_cost: mean(&costs).unwrap_or(0.0),
                 name,
                 count,

@@ -92,7 +92,7 @@ The table of `pi-compaction-measure` (here for the two test sessions of the repo
 Sessions: 2 files in the given paths. Compactions: 3.
 
 Group                                  Count  Sessions  Median words  Mean tokens before  Mean reduction  Re-reads per 100  No re-reads  Mean summary cost
-pi summary (no package)                    1         1             3             640,000               -              0.00         100%              $0.30
+pi summary (no package)                    1         1             3             640,000               -                 -            -              $0.30
 package summary, compact_context, ste      1         1            10             200,000           20.00              5.00           0%              $0.12
 cached summary, plain                      1         1            32               1,340            2.98              0.00         100%              $0.06
 
