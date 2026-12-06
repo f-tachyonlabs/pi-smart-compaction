@@ -1,0 +1,19 @@
+[package]
+name = "pi-compaction-measure"
+version = "0.1.0"
+edition = "2021"
+description = "Measure the compactions in pi session files: summary sources, sizes, costs, and re-reads after each compaction."
+license = "MIT"
+repository = "https://github.com/f-tachyonlabs/pi-smart-compaction"
+readme = "../README.md"
+keywords = ["pi", "compaction", "llm", "measure"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "pi-compaction-measure"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
