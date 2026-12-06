@@ -233,3 +233,31 @@ fn the_median_and_the_rereads_rate() {
     assert_eq!(rereads_per_100(5, 0), 0.0);
     assert_eq!(rereads_per_100(2, 40), 5.0);
 }
+
+#[test]
+fn the_header_shows_the_home_folder_as_a_tilde() {
+    let home = temp("home-tilde");
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    fs::copy(
+        fixtures().join("limit.jsonl"),
+        home.join("sessions/limit.jsonl"),
+    )
+    .unwrap();
+    let out = run(
+        &[],
+        &[
+            ("HOME", &home),
+            ("USERPROFILE", &home),
+            ("PI_CODING_AGENT_SESSION_DIR", &home.join("sessions")),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let first = text(&out.stdout).lines().next().unwrap().to_owned();
+    assert_eq!(
+        first,
+        format!(
+            "Sessions: 1 file in ~{}sessions. Compactions: 2.",
+            std::path::MAIN_SEPARATOR
+        )
+    );
+}

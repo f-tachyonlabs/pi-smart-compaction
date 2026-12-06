@@ -1,7 +1,7 @@
 //! pi-compaction-measure: measure the compactions in pi session files.
 //!
 //! The tool reads local files only. It makes no network request, and it prints no summary text.
-//! File paths appear only in the --json output and in the header line (the folder only).
+//! File paths appear only in the --json output and in the header line (the folder only, with the home folder as "~").
 
 use std::env;
 use std::fs;
@@ -74,6 +74,15 @@ fn expand_tilde(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+/// The path for the table header: a path in the home folder starts with "~", so that a pasted table does not show the user name.
+fn short_path(path: &Path) -> String {
+    match home().and_then(|h| path.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// A non-empty environment variable.
@@ -190,7 +199,7 @@ fn main() -> ExitCode {
                 folder
             }
         };
-        let label = folder.display().to_string();
+        let label = short_path(&folder);
         (vec![folder], label)
     };
 
