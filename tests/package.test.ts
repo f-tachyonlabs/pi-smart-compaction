@@ -38,3 +38,8 @@ test("no old names, private references, or home paths in the shipped files", () 
 	}
 	expect(found).toEqual([]);
 });
+
+test("@types/bun has an exact version", () => {
+	const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+	expect(pkg.devDependencies["@types/bun"]).toMatch(/^\d+\.\d+\.\d+$/);
+});

@@ -1,11 +1,15 @@
 name: CI
 
 on:
+  # A tag v* starts release.yml, which runs this workflow through workflow_call. Thus a tag push does not start it here.
   push:
+    branches: ["**"]
+    tags-ignore: ["v*"]
   pull_request:
   # Each Monday: a new pi release can break the package without a change in this repo.
   schedule:
     - cron: "17 6 * * 1"
+  workflow_call:
 
 permissions:
   contents: read
@@ -79,6 +83,21 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # The lowest Rust version that measure/Cargo.toml accepts (rust-version). The toolchain value must equal it.
+  rust-msrv:
+    name: measure tool (Rust 1.85)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: measure
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: "1.85"
+      - run: rustc --version
       - run: cargo test --locked
 
   privacy:

@@ -6,7 +6,7 @@
       "name": "pi-smart-compaction",
       "devDependencies": {
         "@earendil-works/pi-coding-agent": "1.7.0",
-        "@types/bun": "latest",
+        "@types/bun": "1.4.5",
       },
       "peerDependencies": {
         "@earendil-works/pi-ai": "*",

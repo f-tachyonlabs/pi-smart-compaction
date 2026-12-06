@@ -194,7 +194,7 @@ Limits of these numbers:
 Install it with Rust 1.85 or later:
 
 ```
-cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction pi-compaction-measure
+cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.1.3 --locked pi-compaction-measure
 ```
 
 Or download a binary for Linux, macOS, or Windows from the [releases](https://github.com/f-tachyonlabs/pi-smart-compaction/releases). Each binary has a SHA-256 checksum file.

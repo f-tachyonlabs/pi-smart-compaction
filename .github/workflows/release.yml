@@ -1,7 +1,8 @@
 name: Release
 
-# A tag v* makes the GitHub release and uploads the archives of pi-compaction-measure.
-# A manual run (workflow_dispatch) is a dry run, also when it starts on a tag: it checks the CHANGELOG entry of the
+# A tag v* runs CI (ci.yml), makes a draft GitHub release, uploads the archives of pi-compaction-measure, and then
+# publishes the release. A failed CI run or a failed upload leaves no published release.
+# A manual run (workflow_dispatch) is a dry run, also when it starts on a tag: it runs CI, checks the CHANGELOG entry of the
 # package.json version and builds each archive, but it makes no release and uploads nothing.
 on:
   push:
@@ -23,6 +24,11 @@ jobs:
         shell: bash
         run: |
           version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)"
+          measure="$(sed -n 's/^version = "\(.*\)"$/\1/p' measure/Cargo.toml)"
+          if [[ "$measure" != "$version" ]]; then
+            echo "measure/Cargo.toml has version $measure, but package.json has $version." >&2
+            exit 1
+          fi
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
             echo "The tag ${GITHUB_REF#refs/tags/} does not match the package.json version $version." >&2
             exit 1
@@ -30,8 +36,11 @@ jobs:
           parse-changelog CHANGELOG.md "$version" > /dev/null
           echo "CHANGELOG.md has an entry for $version."
 
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   create:
-    needs: changelog
+    needs: [changelog, ci]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -41,12 +50,14 @@ jobs:
       - uses: taiki-e/create-gh-release-action@045e5c0ed9c50cc1f96de7e891a09ad3daea245f # v1.12.0
         with:
           changelog: CHANGELOG.md
+          # The publish job publishes the release after each upload.
+          draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
   upload:
-    needs: [changelog, create]
+    needs: [changelog, ci, create]
     # The upload runs after create on a tag. In a dry run, create is skipped, and the upload builds without an upload.
-    if: ${{ !cancelled() && needs.changelog.result == 'success' && (needs.create.result == 'success' || needs.create.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.changelog.result == 'success' && needs.ci.result == 'success' && (needs.create.result == 'success' || (needs.create.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,3 +86,15 @@ jobs:
           dry-run: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
           dry-run-intended: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Publish the draft release only when each archive of the matrix is uploaded (the default success() of needs).
+  publish:
+    needs: [upload]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"

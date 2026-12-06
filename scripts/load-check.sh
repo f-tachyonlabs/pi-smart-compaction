@@ -23,7 +23,8 @@ elif command -v gtimeout >/dev/null 2>&1; then
 fi
 
 status=0
-PI_CODING_AGENT_DIR="$tmp/agent" "${timeout_cmd[@]}" "$pi" -p --no-session -ne -e "$repo" \
+# The form ${a[@]+"${a[@]}"} gives nothing for an empty array, also with set -u in bash 3.2 (macOS /bin/bash).
+PI_CODING_AGENT_DIR="$tmp/agent" ${timeout_cmd[@]+"${timeout_cmd[@]}"} "$pi" -p --no-session -ne -e "$repo" \
 	--model anthropic/claude-haiku-5-5 --api-key dummy-no-requests "/smart-compaction" \
 	>"$tmp/out.txt" 2>"$tmp/err.txt" || status=$?
 
