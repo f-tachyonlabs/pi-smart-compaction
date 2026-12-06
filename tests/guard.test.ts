@@ -98,7 +98,7 @@ describe("passive mode", () => {
 	const MODEL = { provider: "anthropic", id: "claude-haiku-5-5", api: "anthropic-messages", contextWindow: 1_000_000, reasoning: true };
 	const effective = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 
-	function setup(owner: { path: string; source: string }) {
+	function setup(owner: { path: string; source: string }, env: Record<string, string> = {}) {
 		const pi: any = fakePi();
 		const summaries: unknown[] = [];
 		const deps = {
@@ -111,7 +111,7 @@ describe("passive mode", () => {
 			getAgentDir: () => join(TMP, "agent"),
 			pkgDir: PKG,
 			entryPath: ENTRY,
-			env: {},
+			env,
 		};
 		const state = register(pi, deps);
 		pi.getAllTools = () => [{ name: "compact_context", sourceInfo: owner }];
@@ -175,6 +175,20 @@ describe("passive mode", () => {
 		expect(notes).toEqual([]);
 		await pi.emit("before_provider_request", { payload: signedPayload() }, ctx);
 		expect(handled(state)).toBe(1);
+	});
+
+	test("trigger off: another package's compact_context does not make this package passive", async () => {
+		const { pi, state, ctx, notes } = setup({ path: "/x/other/index.ts", source: "npm:pi-other-compaction" }, { PI_SMART_COMPACTION_TRIGGER: "off" });
+		pi.getCommands = () => [{ name: "compactor", source: "extension", sourceInfo: { path: "/x/other/index.ts", source: "npm:pi-other-compaction" } }];
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(state.passive).toBeUndefined();
+		expect(notes.filter(([m]) => m.endsWith("(SC_CONFLICT)"))).toEqual([]);
+		// The hint of other packages names the owner of the tool.
+		expect(state.otherPackages).toEqual(["npm:pi-other-compaction"]);
+		// The summary hook still runs.
+		const preparation = { firstKeptEntryId: "e1", messagesToSummarize: [], turnPrefixMessages: [], tokensBefore: 1, fileOps: { read: new Set(), edited: new Set() }, settings: effective };
+		const result = await pi.emit("session_before_compact", { preparation, branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(result).toBeDefined();
 	});
 
 	test("a later session_start without the other owner makes the package active again", async () => {

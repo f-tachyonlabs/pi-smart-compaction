@@ -662,16 +662,27 @@ describe("warnings", () => {
 		expect(state.otherPackages).toEqual([]);
 	});
 
-	test("load errors show one time", async () => {
+	test("a new session shows the load errors again: one time in each session", async () => {
 		const d = tmpDir();
 		cpSync(join(PKG, "policy"), join(d, "policy"), { recursive: true });
 		writeFileSync(join(d, "config.json"), "{ nope");
 		const { pi } = setup({ pkgDir: d });
 		const { ctx, notes } = fakeCtx();
 		await pi.emit("session_start", { reason: "startup" }, ctx);
-		await pi.emit("session_start", { reason: "reload" }, ctx);
-		const errors = notes.filter(([m]) => m.includes("config.json"));
-		expect(errors).toHaveLength(1);
+		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
+		const errors = () => notes.filter(([m]) => m.includes("config.json") && m.endsWith("(SC_POLICY_FILE)"));
+		expect(errors()).toHaveLength(1);
+		await pi.emit("session_start", { reason: "new" }, ctx);
+		expect(errors()).toHaveLength(2);
+	});
+
+	test("a new session shows the drift warning again", async () => {
+		const { pi } = setup({ eff: late, agentDir: optedIn() });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("model_select", { model: HAIKU }, ctx);
+		await pi.emit("session_start", { reason: "new" }, ctx);
+		expect(notes.filter(([m]) => m.endsWith("(SC_DRIFT)"))).toHaveLength(2);
 	});
 });
 

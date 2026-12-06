@@ -269,6 +269,7 @@ Do not install two packages that register the `compact_context` tool:
 - When both load at the start of pi, pi stops with the error `Tool "compact_context" conflicts with …` and exits with code 1. Remove one of the two packages.
 - When the other package loads first and this package loads later (for example, with `/reload`, or in an SDK host), this package goes into passive mode: it does nothing, and `/smart-compaction` shows `passive (another package owns compact_context: …)` with the code `SC_CONFLICT`.
 - When this package loads first, it cannot see the other package. Then the error of pi above shows the conflict.
+- With `PI_SMART_COMPACTION_TRIGGER=off` (or `"trigger": "off"`), this package does not register `compact_context`, so no conflict occurs. The other parts stay on, and the status names the other package in the line "Other packages may also change compaction: …".
 
 ## Upgrade
 

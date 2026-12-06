@@ -74,6 +74,8 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 	// The lists of pi are complete after the load of all extensions, so the guard runs here and not in register().
 	realPi.on("session_start", (_event: any, ctx: any) => {
 		warnedKeys.clear();
+		warnedModels.clear();
+		errorsShown = false;
 		optIn = undefined;
 		state.reasoning = newReasoningCounts();
 		let tools: any[] = [];
@@ -84,8 +86,9 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		} catch {
 			// No lists: no guard and no hint.
 		}
-		// The conflict guard (D2). pi gives the first extension that registered compact_context.
-		const owner = toolOwner(tools, deps.entryPath);
+		// The conflict guard (D2). pi gives the first extension that registered compact_context. With the trigger off, this
+		// package registers no tool, so no conflict is possible: the other tool goes to the hint of other packages.
+		const owner = switches.trigger === "off" ? undefined : toolOwner(tools, deps.entryPath);
 		state.passive = owner === undefined ? undefined : { owner };
 		if (owner !== undefined) {
 			const what = `another package owns compact_context: ${owner}. This package does nothing in this session.`;

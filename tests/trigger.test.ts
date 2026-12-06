@@ -440,14 +440,14 @@ describe("notes", () => {
 		expect(notes).toEqual([["smart-compaction: a context note failed: boom.\nNo action needed. Report the error if it repeats. (SC_NOTE_FAILED)", "warning"]]);
 	});
 
-	test("a bad trigger file gives one load error, and the notes use the built-in texts. With the trigger off, the file does not load", async () => {
+	test("a bad trigger file gives one load error in each session, and the notes use the built-in texts. With the trigger off, the file does not load", async () => {
 		const d = join(TMP, "bad-texts");
 		cpSync(join(PKG, "policy"), join(d, "policy"), { recursive: true });
 		const file = join(d, "policy/trigger-texts.json");
 		writeFileSync(file, "{ bad json");
 		const { pi, ctx, notes, step } = setup({ pkgDir: d });
 		await pi.emit("session_start", { reason: "startup" }, ctx);
-		await pi.emit("session_start", { reason: "reload" }, ctx);
+		await pi.emit("model_select", { model: ctx.model }, ctx);
 		expect(notes).toHaveLength(1);
 		expect(notes[0][0]).toStartWith(`smart-compaction: ${file}: the file does not parse (`);
 		expect(notes[0][1]).toBe("warning");

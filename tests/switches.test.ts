@@ -198,7 +198,7 @@ describe("the extension reads the switches", () => {
 		expect(state.switchSources.trigger).toBe("file");
 	});
 
-	test("the warnings of the user file show one time, with the load errors, at the first model check", async () => {
+	test("the warnings of the user file show one time in each session, with the load errors, at the first model check", async () => {
 		const { pi } = setup({ PI_SMART_COMPACTION_STYLE: "bold" });
 		const notes: Array<[string, string]> = [];
 		const ctx: any = {
@@ -210,9 +210,11 @@ describe("the extension reads the switches", () => {
 			getSystemPrompt: () => "",
 		};
 		await pi.emit("session_start", { reason: "startup" }, ctx);
-		await pi.emit("session_start", { reason: "reload" }, ctx);
-		const coded = notes.filter(([m]) => m.endsWith("(SC_SWITCH_VALUE)"));
-		expect(coded).toHaveLength(1);
-		expect(coded[0][1]).toBe("warning");
+		await pi.emit("model_select", { model: { ...ctx.model, id: "other" } }, ctx);
+		const coded = () => notes.filter(([m]) => m.endsWith("(SC_SWITCH_VALUE)"));
+		expect(coded()).toHaveLength(1);
+		expect(coded()[0][1]).toBe("warning");
+		await pi.emit("session_start", { reason: "new" }, ctx);
+		expect(coded()).toHaveLength(2);
 	});
 });
