@@ -623,6 +623,84 @@ describe("apply and reset", () => {
 		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
 	});
 
+	test("an explicit null: apply lists it as null and replaces it; reset puts back null, not an absent field", async () => {
+		// pi stops with an error on an explicit null, as on "16k" (settings-manager.js). Thus null is a value, not an absent field.
+		const haiku = "anthropic/claude-haiku-5-5";
+		const original = { ...OLD, compaction: { ...OLD.compaction, reserveTokens: null, modelOverrides: { [haiku]: { keepRecentTokens: null } } } };
+		const dir = agentDir(JSON.stringify(original));
+		const first = uiContext(dir);
+		await runApply([], first.ctx, applyDeps(dir).d, stateFor(dir));
+		const applied = readJson(settingsPath(dir)).compaction;
+		expect(applied.reserveTokens).toBe(32_769);
+		// The policy wants no keepRecentTokens override for this model, so apply deletes the null.
+		expect(applied.modelOverrides[haiku]).toEqual({ reserveTokens: 400_001 });
+		const message = first.confirms[0][1];
+		expect(message).toContain("(all models) reserveTokens: null → 32,769");
+		expect(message).toContain(`${haiku} keepRecentTokens: null → absent`);
+		expect(message).toContain("Changes: 3 new, 2 changed, 1 removed.");
+		expect(message).toContain("pi cannot read reserveTokens null now, and compaction starts at 600,000 tokens after the change.");
+		const ui = uiContext(dir);
+		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.confirms[0][1]).toContain("(all models) reserveTokens: 32,769 → null");
+		// The dialog counts a new value (absent → null) and lists only existing values. The change file has each line.
+		expect(ui.confirms[0][1]).toContain("Changes: 1 new, 2 changed, 3 removed.");
+		const changeFile = join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000-2.txt");
+		expect(readFileSync(changeFile, "utf8")).toContain(`${haiku} keepRecentTokens: absent → null`);
+		expect(ui.confirms[0][1]).toContain("pi cannot read reserveTokens null after the change.");
+		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
+	});
+
+	test("a state file of 0.1.1 (no null marks): old null still means an absent field, so reset deletes the field", async () => {
+		const dir = agentDir(JSON.stringify({ compaction: { reserveTokens: 32_769 } }));
+		const change = { model: null, field: "reserveTokens", old: null, new: 32_769 };
+		writeFileSync(join(dir, STATE_FILE), JSON.stringify({ version: "0.1.1", time: "t", policy: DEFAULT_POLICY, changes: [change] }));
+		await runReset([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction).toEqual({});
+	});
+
+	test("reset skips a value that the user set to null after apply", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const models = [m("p", "small", 100_000)].map((x) => ({ ...x, api: "x", name: x.id }));
+		await runApply([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
+		const after = readJson(settingsPath(dir));
+		// apply removed nothing here; the user then writes null where apply wrote a number.
+		after.compaction.keepRecentTokens = null;
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const lines = await runReset([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
+		expect(lines).toContain("Skipped (changed after apply): (all models) keepRecentTokens: 20,000 → 40,000");
+		expect(readJson(settingsPath(dir)).compaction.keepRecentTokens).toBeNull();
+	});
+
+	test("print mode, reset --yes: stdout lists each skipped value one time, with no cap", async () => {
+		const { dir, apply } = skippedSetup(manyModels);
+		await apply();
+		const after = readJson(settingsPath(dir));
+		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key] = { reserveTokens: 1, keepRecentTokens: 2 };
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const { d, out } = applyDeps(dir);
+		const p = printContext(dir);
+		p.ctx.modelRegistry = { getAll: () => manyModels };
+		await runReset(["--yes"], p.ctx, d, stateFor(dir));
+		const printed = out.join("").split("\n");
+		expect(printed.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(30);
+		expect(new Set(printed.filter((line: string) => line.startsWith("Skipped"))).size).toBe(30);
+		expect(printed.some((line: string) => line.startsWith("and ") && line.endsWith(" more."))).toBe(false);
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(16_384);
+	});
+
+	test("print mode, reset with nothing to put back: stdout lists each skipped value, with no cap", async () => {
+		const { dir, apply } = skippedSetup(manyModels);
+		await apply();
+		const after = readJson(settingsPath(dir));
+		after.compaction = { reserveTokens: 7, keepRecentTokens: 8 };
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const { d, out } = applyDeps(dir);
+		await runReset(["--yes"], printContext(dir).ctx, d, stateFor(dir));
+		const printed = out.join("").split("\n");
+		expect(printed.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(32);
+		expect(printed.some((line: string) => line.startsWith("and ") && line.endsWith(" more."))).toBe(false);
+	});
+
 	/** settings.json after apply, with each value that apply wrote changed by hand: reset skips each one. */
 	function skippedSetup(models: any[]) {
 		const dir = agentDir(JSON.stringify(OLD));
@@ -696,7 +774,7 @@ describe("apply and reset", () => {
 			register(pi, { ...deps(dir), env: {} });
 			await pi.emit("session_start", { type: "session_start", reason: "reload" }, after.ctx);
 		};
-		return { ctx, old, after };
+		return { ctx, old, after, makeStale: () => (stale = true) };
 	}
 
 	for (const sub of ["apply", "reset"] as const) {
@@ -715,6 +793,23 @@ describe("apply and reset", () => {
 			expect(lines.at(-1)).toBe("The session reloaded.");
 		});
 	}
+
+	test("a reload that fails after pi made the ctx stale (pi shows 'Reload failed'): the UI object from before the reload shows the result", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const r = reloadingContext(dir);
+		// As in interactive mode: pi makes the old ctx stale, the reload fails before a new instance starts, and pi catches the error.
+		r.old.ctx.reload = async () => {
+			r.makeStale();
+		};
+		const lines = await runApply([], r.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		const shown = r.old.notes.filter(([text]) => text.includes("Changed: "));
+		expect(shown).toHaveLength(1);
+		expect(shown[0][1]).toBe("info");
+		expect(shown[0][0]).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
+		expect(shown[0][0]).toEndWith("Run /reload to use the new values.");
+		expect(lines.at(-1)).toBe("Run /reload to use the new values.");
+	});
 
 	test("a reload that does not start a new instance (an SDK host without command actions): the old ctx shows the result", async () => {
 		const dir = agentDir(JSON.stringify(OLD));

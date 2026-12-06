@@ -1,6 +1,6 @@
 [package]
 name = "pi-compaction-measure"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.85"
 description = "Measure the compactions in pi session files: summary sources, sizes, costs, and re-reads after each compaction."

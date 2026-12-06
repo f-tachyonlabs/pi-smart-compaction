@@ -5,7 +5,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { CODES, ScError } from "./codes.ts";
 import type { Policy } from "./policy.ts";
-import { type Change, jsonEqual } from "./settings-file.ts";
+import { type Change, isNoChange } from "./settings-file.ts";
 
 export const STATE_FILE = "smart-compaction-state.json";
 
@@ -23,12 +23,16 @@ export interface OptInState {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 // A value is any JSON value. apply writes numbers, but the old value can be any value that the user had (for example "16k").
 const isValue = (value: unknown) => value !== undefined;
+// A null mark is true or absent, and only a null value can have it. A state file of 0.1.1 or earlier has no marks.
+const isMark = (mark: unknown, value: unknown) => mark === undefined || (mark === true && value === null);
 const isChange = (value: unknown): value is Change =>
 	isObject(value) &&
 	(value.model === null || typeof value.model === "string") &&
 	(value.field === "reserveTokens" || value.field === "keepRecentTokens") &&
 	isValue(value.old) &&
-	isValue(value.new);
+	isValue(value.new) &&
+	isMark(value.oldNull, value.old) &&
+	isMark(value.newNull, value.new);
 
 /** Read the state file. A missing file gives {}. A file that is not valid gives an error with a code. */
 export function readState(agentDir: string): { state?: OptInState; error?: string } {
@@ -78,7 +82,13 @@ export function mergeStateChanges(previous: readonly Change[], next: readonly Ch
 	for (const c of previous) merged.set(id(c), { ...c });
 	for (const c of next) {
 		const earlier = merged.get(id(c));
-		merged.set(id(c), earlier ? { ...earlier, new: c.new } : { ...c });
+		if (!earlier) {
+			merged.set(id(c), { ...c });
+			continue;
+		}
+		// Keep the earlier old value and its mark. Take the later new value and its mark.
+		const { newNull: _, ...rest } = earlier;
+		merged.set(id(c), { ...rest, new: c.new, ...(c.newNull && { newNull: true as const }) });
 	}
-	return [...merged.values()].filter((c) => !jsonEqual(c.old, c.new));
+	return [...merged.values()].filter((c) => !isNoChange(c));
 }

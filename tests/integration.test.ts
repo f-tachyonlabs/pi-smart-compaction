@@ -339,4 +339,47 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		expect(reserve()).toBe(16_384);
 		expect(notes.filter(([text]) => text.startsWith("Changed: "))).toHaveLength(2);
 	}, 30_000);
+
+	test("a reload that fails after pi made the ctx stale: the result still shows, with the backup path, and pi reports no extension error", async () => {
+		const run = await startSession("reload-fails", { reserveTokens: 16_384, keepRecentTokens: 20_000 }, {}, []);
+		const notes: Array<[string, string]> = [];
+		const errors: string[] = [];
+		const ui = { notify: (message: string, type = "info") => notes.push([message, type]), confirm: async () => true };
+		const uiContext = new Proxy(ui, { get: (target: any, name) => target[name] ?? (() => undefined) });
+		const session = run.session;
+		const reloadErrors: string[] = [];
+		await session.bindExtensions({
+			uiContext,
+			mode: "tui",
+			commandContextActions: {
+				waitForIdle: async () => {},
+				newSession: async () => ({ cancelled: true }),
+				fork: async () => ({ cancelled: true }),
+				navigateTree: async () => ({ cancelled: true }),
+				switchSession: async () => ({ cancelled: true }),
+				// As interactive mode: pi catches a reload error and shows "Reload failed".
+				reload: async () => {
+					try {
+						await session.reload();
+					} catch (err) {
+						reloadErrors.push((err as Error).message);
+					}
+				},
+			},
+			onError: (error: any) => errors.push(error.error),
+		});
+		// The reload fails after pi made the old ctx stale (agent-session.js: invalidate, then the reload of the resources).
+		const loader = (session as any)._resourceLoader;
+		loader.reload = async () => {
+			throw new Error("test: the resource reload failed");
+		};
+		await session.prompt("/smart-compaction apply");
+		expect(reloadErrors).toEqual(["test: the resource reload failed"]);
+		expect(errors).toEqual([]);
+		const shown = notes.filter(([text]) => text.startsWith("Changed: "));
+		expect(shown).toHaveLength(1);
+		expect(shown[0][1]).toBe("info");
+		expect(shown[0][0]).toContain("Backup: ");
+		expect(shown[0][0]).toEndWith("Run /reload to use the new values.");
+	}, 30_000);
 });

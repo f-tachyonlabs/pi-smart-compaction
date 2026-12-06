@@ -10,8 +10,10 @@ const FIELDS: readonly ChangeField[] = ["reserveTokens", "keepRecentTokens"];
 
 /**
  * One change of one field. model null means the top-level field of the compaction object.
- * A null value means that the field is absent. apply writes numbers. An old value is the value that the user had, which can
- * be any JSON value (pi ignores a value that is not a number, but reset puts it back as it was).
+ * A null value means that the field is absent, except when the mark oldNull or newNull is set: then the value is an explicit
+ * JSON null in settings.json. apply writes numbers. An old value is the value that the user had, which can be any JSON value.
+ * pi stops with an error on a value that is not a whole number of 0 or more (also on null), but reset puts it back as it was.
+ * A state file of 0.1.1 or earlier has no marks, so its null values mean absent fields, as before.
  */
 export type ChangeValue = unknown;
 export interface Change {
@@ -19,6 +21,22 @@ export interface Change {
 	field: ChangeField;
 	old: ChangeValue;
 	new: ChangeValue;
+	/** True when old is an explicit null, not an absent field. */
+	oldNull?: true;
+	/** True when new is an explicit null, not an absent field. Only reset writes an explicit null. */
+	newNull?: true;
+}
+
+/** True when the old or the new side of a change is an absent field (null without the mark). */
+export const oldAbsent = (c: Change) => c.old === null && !c.oldNull;
+export const newAbsent = (c: Change) => c.new === null && !c.newNull;
+
+/** True when a change does not change the file: the same value, and the same absent or null state. */
+export const isNoChange = (c: Change) => jsonEqual(c.old, c.new) && oldAbsent(c) === newAbsent(c);
+
+/** The change that undoes c: old and new swap, and so do the marks. */
+export function reverseChange(c: Change): Change {
+	return { model: c.model, field: c.field, old: c.new, new: c.old, ...(c.newNull && { oldNull: true as const }), ...(c.oldNull && { newNull: true as const }) };
 }
 
 type Json = Record<string, unknown>;
@@ -53,10 +71,10 @@ export function parseSettings(text: string, path = "settings.json"): Json {
 	return settings;
 }
 
-/** The value of a field as a change value: absent is null. */
-const fieldValue = (entry: unknown, field: ChangeField): ChangeValue => {
-	if (!isObject(entry) || !(field in entry)) return null;
-	return entry[field];
+/** The value of a field as a change value: absent is null. isNull is true for an explicit null. */
+const fieldValue = (entry: unknown, field: ChangeField): { value: ChangeValue; isNull: boolean } => {
+	if (!isObject(entry) || !(field in entry)) return { value: null, isNull: false };
+	return { value: entry[field], isNull: entry[field] === null };
 };
 
 /**
@@ -72,8 +90,10 @@ export function mergeCompaction(current: unknown, block: CompactionBlock, regist
 	const base = isObject(current) ? current : {};
 	const overrides = isObject(base.modelOverrides) ? base.modelOverrides : {};
 	const changes: Change[] = [];
-	const add = (model: string | null, field: ChangeField, old: ChangeValue, next: number | null) => {
-		if (!jsonEqual(old, next)) changes.push({ model, field, old, new: next });
+	// next is a number, or null for an absent field. An explicit null always differs from it.
+	const add = (model: string | null, field: ChangeField, old: { value: ChangeValue; isNull: boolean }, next: number | null) => {
+		const change: Change = { model, field, old: old.value, new: next, ...(old.isNull && { oldNull: true as const }) };
+		if (!isNoChange(change)) changes.push(change);
 	};
 	for (const field of FIELDS) add(null, field, fieldValue(base, field), block[field]);
 	const keys = [...new Set([...Object.keys(block.modelOverrides), ...registryKeys])].sort();
@@ -85,28 +105,30 @@ export function mergeCompaction(current: unknown, block: CompactionBlock, regist
 }
 
 /**
- * Put the new value of each change into a copy of the compaction object. null deletes the field. An entry that becomes empty
- * goes away, and a modelOverrides object that becomes empty goes away too. reset uses this function with old and new swapped.
+ * Put the new value of each change into a copy of the compaction object. An absent new value deletes the field; an explicit
+ * null (newNull) writes null. An entry that becomes empty goes away, and a modelOverrides object that becomes empty goes away
+ * too. reset uses this function with reverseChange.
  */
 export function applyChanges(current: unknown, changes: readonly Change[]): Json {
 	const result: Json = isObject(current) ? structuredClone(current) : {};
 	for (const change of changes) {
+		const remove = newAbsent(change);
 		if (change.model === null) {
-			if (change.new === null) delete result[change.field];
+			if (remove) delete result[change.field];
 			else result[change.field] = change.new;
 			continue;
 		}
 		if (!isObject(result.modelOverrides)) {
-			if (change.new === null) continue;
+			if (remove) continue;
 			result.modelOverrides = {};
 		}
 		const overrides = result.modelOverrides as Json;
 		if (!isObject(overrides[change.model])) {
-			if (change.new === null) continue;
+			if (remove) continue;
 			overrides[change.model] = {};
 		}
 		const entry = overrides[change.model] as Json;
-		if (change.new === null) delete entry[change.field];
+		if (remove) delete entry[change.field];
 		else entry[change.field] = change.new;
 		if (Object.keys(entry).length === 0) {
 			delete overrides[change.model];
@@ -116,18 +138,18 @@ export function applyChanges(current: unknown, changes: readonly Change[]): Json
 	return result;
 }
 
-/** One line for each change: "<model or (all models)> <field>: <old or absent> → <new or absent>". */
+/** One line for each change: "<model or (all models)> <field>: <old, null, or absent> → <new, null, or absent>". */
 export function changeLines(changes: readonly Change[]): string[] {
-	const value = (n: ChangeValue) => (n === null ? "absent" : typeof n === "number" ? fmt(n) : JSON.stringify(n));
-	return changes.map((c) => `${c.model ?? "(all models)"} ${c.field}: ${value(c.old)} → ${value(c.new)}`);
+	const value = (n: ChangeValue, absent: boolean) => (absent ? "absent" : typeof n === "number" ? fmt(n) : JSON.stringify(n));
+	return changes.map((c) => `${c.model ?? "(all models)"} ${c.field}: ${value(c.old, oldAbsent(c))} → ${value(c.new, newAbsent(c))}`);
 }
 
-/** The counts of the changes: added (old absent), removed (new absent), and changed (both set). */
+/** The counts of the changes: added (old absent), removed (new absent), and changed (both set; null counts as set). */
 export function countChanges(changes: readonly Change[]): { added: number; changed: number; removed: number } {
 	const counts = { added: 0, changed: 0, removed: 0 };
 	for (const c of changes) {
-		if (c.old === null) counts.added++;
-		else if (c.new === null) counts.removed++;
+		if (oldAbsent(c)) counts.added++;
+		else if (newAbsent(c)) counts.removed++;
 		else counts.changed++;
 	}
 	return counts;

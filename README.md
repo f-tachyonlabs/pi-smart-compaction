@@ -5,7 +5,7 @@ Better compaction for the [pi](https://github.com/earendil-works/pi) coding agen
 ## Quick start
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.1
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.2
 /reload
 /smart-compaction
 ```
@@ -46,7 +46,7 @@ The `<agent dir>` is `~/.pi/agent`, or the folder of `PI_CODING_AGENT_DIR`. If y
 
 A model that you add later has no policy values. The status then tells you to run `apply` again.
 
-To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps (the first 20 in the dialog; the change file has all of them). It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
+To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps (the first 20 in the dialog; print mode and the change file list all of them). An explicit `null` in `settings.json` counts as a value: `reset` puts back `null`, not an absent field. It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
 
 ## What you'll see
 
@@ -54,7 +54,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 
 <!-- sample: status -->
 ```
-smart-compaction 0.1.1: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+smart-compaction 0.1.2: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
 ```
 
@@ -268,7 +268,7 @@ Do not install two packages that register the `compact_context` tool:
 
 ## Upgrade
 
-The install line has a version tag, for example `@v0.1.1`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+The install line has a version tag, for example `@v0.1.2`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
 
 ```
 pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v<new version>

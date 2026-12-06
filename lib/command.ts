@@ -24,7 +24,9 @@ import {
 	countChanges,
 	jsonEqual,
 	mergeCompaction,
+	oldAbsent,
 	parseSettings,
+	reverseChange,
 	writeChangeFile,
 	writeSettingsChecked,
 } from "./settings-file.ts";
@@ -80,7 +82,7 @@ function readSettings(path: string): Record<string, unknown> {
 function dialogText(head: string[], changes: Change[], changeFile: string): string {
 	const counts = countChanges(changes);
 	// The new values are a count only. The existing values that change or go away are listed.
-	const listed = changeLines(changes.filter((c) => c.old !== null));
+	const listed = changeLines(changes.filter((c) => !oldAbsent(c)));
 	const shown = listed.slice(0, DIALOG_LINES);
 	const more = listed.length - shown.length;
 	return [
@@ -107,6 +109,8 @@ async function confirmAndWrite(
 		next: Record<string, unknown>;
 		changes: Change[];
 		head: string[];
+		/** The head for print mode, which has no cap. The default is head. */
+		printHead?: string[];
 		/** Lines for the change file only, before the change lines. */
 		fileHead?: string[];
 		title: string;
@@ -121,7 +125,7 @@ async function confirmAndWrite(
 		const yes = await ctx.ui.confirm(plan.title, dialogText(plan.head, plan.changes, changeFile));
 		if (!yes) return { lines: ["Nothing changed."], written: false };
 	} else {
-		const listing = [...plan.head, ...all];
+		const listing = [...(plan.printHead ?? plan.head), ...all];
 		if (!args.includes("--yes")) {
 			const fix = CODES.SC_NEEDS_YES.fix.replace("{sub}", sub);
 			return { lines: [...listing, `Change list: ${changeFile}`, scText("SC_NEEDS_YES", "nothing changed: print mode has no confirmation dialog.", fix)], written: false };
@@ -165,6 +169,9 @@ export function takeReloadHandoff(event: any, ctx: any, deps: Deps): void {
  * If no new instance took the hand-off (a host without a reload, or a reload that failed), try the old ctx.
  */
 async function reloadAndReport(ctx: any, deps: Deps, lines: string[], level: "info" | "warning"): Promise<string[]> {
+	// The UI object of pi stays usable after a reload (only the ctx getters check that the ctx is active). If the reload fails
+	// after pi made the ctx stale, this object still shows the lines next to pi's "Reload failed".
+	const ui = ctx.hasUI ? ctx.ui : undefined;
 	const handoff: Handoff = { agentDir: deps.getAgentDir() };
 	(globalThis as any)[HANDOFF] = handoff;
 	let failure: unknown;
@@ -182,9 +189,10 @@ async function reloadAndReport(ctx: any, deps: Deps, lines: string[], level: "in
 	}
 	const shown = [...lines, "Run /reload to use the new values."];
 	try {
-		report(ctx, deps, shown, level);
+		if (ui) ui.notify(shown.join("\n"), level);
+		else report(ctx, deps, shown, level);
 	} catch {
-		// The reload made ctx stale, and no new instance can show the lines. pi shows its own reload messages.
+		// No UI can show the lines. The backup and the change list stay on disk, and pi shows its own reload messages.
 	}
 	if (failure !== undefined) throw failure;
 	return shown;
@@ -298,22 +306,27 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 		const existed = existsSync(path);
 		const settings = readSettings(path);
 		const current = (settings.compaction ?? {}) as Record<string, any>;
-		const valueNow = (c: Change): unknown => {
+		/** True when settings.json still holds the value that apply wrote: the same value, or the same absent field. */
+		const stillApplied = (c: Change): boolean => {
 			const entry = c.model === null ? current : current.modelOverrides?.[c.model];
-			return entry && typeof entry === "object" && c.field in entry ? entry[c.field] : null;
+			const present = !!entry && typeof entry === "object" && c.field in entry;
+			if (c.new === null && !c.newNull) return !present;
+			return present && jsonEqual(entry[c.field], c.new);
 		};
 		const back: Change[] = [];
 		const skipped: string[] = [];
 		for (const c of stateFile.state.changes) {
-			if (jsonEqual(valueNow(c), c.new)) back.push({ ...c, old: c.new, new: c.old });
+			if (stillApplied(c)) back.push(reverseChange(c));
 			else skipped.push(`Skipped (changed after apply): ${changeLines([c])[0]}`);
 		}
+		// Print mode has no dialog and no cap: stdout lists each skipped value. The UI shows at most DIALOG_LINES.
+		const shownSkipped = ctx.hasUI ? capped(skipped) : skipped;
 		if (back.length === 0) {
 			// The state file goes away. Thus a long list of skipped values goes to a change file first.
 			const listed = skipped.length > DIALOG_LINES ? [`Full list: ${writeChangeFile(join(agentDir, "backups"), "settings.json", skipped, deps.now?.() ?? new Date())}`] : [];
 			deleteState(agentDir);
 			return {
-				lines: [...capped(skipped), ...listed, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."],
+				lines: [...shownSkipped, ...listed, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."],
 			};
 		}
 		const next = applyChanges(settings.compaction, back);
@@ -323,13 +336,15 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 			next,
 			changes: back,
 			head: [...capped(skipped), ...thresholdLine(ctx, settings.compaction, next)],
+			printHead: [...skipped, ...thresholdLine(ctx, settings.compaction, next)],
 			fileHead: skipped,
 			title: "Reset the smart-compaction threshold?",
 			existed,
 		});
 		if (!result.written) return { lines: result.lines };
 		deleteState(agentDir);
-		return { lines: [...capped(skipped), ...result.lines], reload: ctx.hasUI };
+		// In print mode, stdout already lists each skipped value before the write. The result does not list them again.
+		return { lines: [...(ctx.hasUI ? capped(skipped) : []), ...result.lines], reload: ctx.hasUI };
 	});
 }
 

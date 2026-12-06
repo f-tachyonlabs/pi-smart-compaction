@@ -2,6 +2,23 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
+## 0.1.2 (2026-12-06)
+
+### What changes for you
+
+- Install the new tag: `pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.2`, then run `/reload`. pi replaces the old entry. You do not need to run `apply` again. The state file of 0.1.1 stays valid.
+
+### Fixed
+
+- `reset` puts back an explicit `null` in `settings.json` as `null`. Before, it deleted the field. The change lists show `null` and `absent` as different values.
+- `apply` now removes an explicit `null` where the policy wants no value. Before, the `null` stayed, and pi stopped with an error on it.
+- In print mode, `reset --yes` lists each value that it keeps, with no cap of 20 lines. The dialog keeps the cap.
+- If a reload after `apply` or `reset` fails, the result line with the backup path still shows, next to pi's "Reload failed".
+
+### Changed
+
+- Each GitHub Action in the workflows is pinned to a full commit hash.
+
 ## 0.1.1 (2026-12-06)
 
 ### What changes for you

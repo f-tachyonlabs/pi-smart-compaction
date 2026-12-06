@@ -8,3 +8,9 @@
 - **Cons:** An npm account and a release step for each version. Two install sources to keep the same.
 - **Context:** v0.1.0 uses the git install only. `package.json` already has the `pi-package` keyword. pi installs git packages with `--omit=dev --omit=peer`; check that npm installs behave the same.
 - **Depends on:** a stable v0.x release and a check that the npm name is still free.
+
+## Keep the action pins current
+
+- **What:** Update the commit hashes of the GitHub Actions in `.github/workflows/` when a new version of an action has a fix. A Dependabot configuration for `github-actions` can open these pull requests.
+- **Why:** 0.1.2 pins each action to a full commit hash. A pin does not get the fixes of new versions.
+- **Context:** The comment after each hash gives the version. `tests/workflows.test.ts` checks the format.
