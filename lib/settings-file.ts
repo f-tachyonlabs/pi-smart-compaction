@@ -156,14 +156,15 @@ const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(
 /**
  * Run fn while this process holds pi's lock of settings.json. pi (proper-lockfile) uses the folder "<settingsPath>.lock"
  * next to the path as given (not next to the link target). If the folder exists, try again every 20 ms for waitMs.
- * A lock folder older than staleMs is stale: remove it. At the end, throw ScError SC_SETTINGS_LOCKED.
+ * Inside the wait time, a lock folder older than staleMs is stale: remove it. After waitMs, throw ScError SC_SETTINGS_LOCKED.
  * The lock folder goes away after fn returns or throws.
  */
-export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { waitMs?: number; staleMs?: number } = {}): T {
+export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { waitMs?: number; staleMs?: number; now?: () => number } = {}): T {
 	const waitMs = opts.waitMs ?? 1_000;
 	const staleMs = opts.staleMs ?? 10_000;
+	const now = opts.now ?? Date.now;
 	const lock = `${settingsPath}.lock`;
-	const start = Date.now();
+	const start = now();
 	for (;;) {
 		try {
 			mkdirSync(lock);
@@ -173,9 +174,15 @@ export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { w
 				throw new ScError("SC_SETTINGS_WRITE", `the lock ${lock} cannot be made: ${(err as Error).message}.`, CODES.SC_SETTINGS_WRITE.fix.replace("{path}", dirname(lock)));
 			}
 		}
+		// Check the deadline before the stale rule. After a long pause of this process (for example a system sleep), each lock
+		// looks old, also a lock that another program holds now. Thus remove a stale lock only inside the wait time.
+		const time = now();
+		if (time - start >= waitMs) {
+			throw new ScError("SC_SETTINGS_LOCKED", `another program holds ${lock}.`, CODES.SC_SETTINGS_LOCKED.fix);
+		}
 		let age = 0;
 		try {
-			age = Date.now() - statSync(lock).mtimeMs;
+			age = time - statSync(lock).mtimeMs;
 		} catch {
 			// The other program removed its lock. Try again at once.
 			continue;
@@ -183,9 +190,6 @@ export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { w
 		if (age > staleMs) {
 			rmSync(lock, { recursive: true, force: true });
 			continue;
-		}
-		if (Date.now() - start >= waitMs) {
-			throw new ScError("SC_SETTINGS_LOCKED", `another program holds ${lock}.`, CODES.SC_SETTINGS_LOCKED.fix);
 		}
 		sleep(20);
 	}

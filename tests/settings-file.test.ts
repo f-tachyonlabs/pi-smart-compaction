@@ -177,6 +177,16 @@ describe("withSettingsLock", () => {
 		expect(existsSync(`${file}.lock`)).toBe(true);
 	});
 
+	test("a long pause of this process (for example a system sleep) gives SC_SETTINGS_LOCKED; the lock of the other program stays", () => {
+		const file = join(tmpDir(), "settings.json");
+		mkdirSync(`${file}.lock`);
+		// The first read of the clock is the start. Each later read is 20 s later: the wait is over, and the lock looks stale.
+		let reads = 0;
+		const now = () => Date.now() + (reads++ === 0 ? 0 : 20_000);
+		expect(codeOf(() => withSettingsLock(file, () => 1, { now }))).toBe("SC_SETTINGS_LOCKED");
+		expect(existsSync(`${file}.lock`)).toBe(true);
+	});
+
 	test("a stale lock (11 s old) goes away, and fn runs", () => {
 		const file = join(tmpDir(), "settings.json");
 		mkdirSync(`${file}.lock`);
