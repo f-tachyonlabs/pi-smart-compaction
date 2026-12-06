@@ -608,13 +608,18 @@ describe("apply and reset", () => {
 	test("reset puts back an old value that is not a number", async () => {
 		const original = { ...OLD, compaction: { ...OLD.compaction, reserveTokens: "16k" } };
 		const dir = agentDir(JSON.stringify(original));
-		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const first = uiContext(dir);
+		await runApply([], first.ctx, applyDeps(dir).d, stateFor(dir));
 		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		// pi stops with an error on a value that is not a whole number. The threshold line says so, and shows no NaN.
+		expect(first.confirms[0][1]).toContain('anthropic/claude-haiku-5-5: pi cannot read reserveTokens "16k" now, and compaction starts at 600,000 tokens after the change.');
 		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
 		const ui = uiContext(dir);
 		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
 		expect(ui.confirms).toHaveLength(1);
 		expect(ui.confirms[0][1]).toContain('(all models) reserveTokens: 32,769 → "16k"');
+		expect(ui.confirms[0][1]).toContain('compaction starts at 600,000 tokens now, and pi cannot read reserveTokens "16k" after the change.');
+		expect(first.confirms[0][1] + ui.confirms[0][1]).not.toContain("NaN");
 		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
 	});
 

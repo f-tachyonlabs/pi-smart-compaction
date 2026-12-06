@@ -1,8 +1,8 @@
 name: Release
 
 # A tag v* makes the GitHub release and uploads the archives of pi-compaction-measure.
-# A manual run (workflow_dispatch) is a dry run: it checks the CHANGELOG entry of the package.json version and builds each
-# archive, but it makes no release and uploads nothing.
+# A manual run (workflow_dispatch) is a dry run, also when it starts on a tag: it checks the CHANGELOG entry of the
+# package.json version and builds each archive, but it makes no release and uploads nothing.
 on:
   push:
     tags: ["v*"]
@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)"
-          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
             echo "The tag ${GITHUB_REF#refs/tags/} does not match the package.json version $version." >&2
             exit 1
           fi
@@ -32,7 +32,7 @@ jobs:
 
   create:
     needs: changelog
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -72,6 +72,6 @@ jobs:
           manifest-path: measure/Cargo.toml
           target: ${{ matrix.target }}
           checksum: sha256
-          dry-run: ${{ !startsWith(github.ref, 'refs/tags/') }}
-          dry-run-intended: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          dry-run: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
+          dry-run-intended: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
           token: ${{ secrets.GITHUB_TOKEN }}

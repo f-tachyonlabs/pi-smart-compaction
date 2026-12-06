@@ -217,13 +217,19 @@ function thresholdLine(ctx: any, before: unknown, after: Record<string, unknown>
 	const model = ctx.model;
 	if (!model || !isValidWindow(model.contextWindow)) return [];
 	const key = `${model.provider}/${model.id}`;
-	const startOf = (compaction: unknown) => {
+	/** The threshold at one time, or the value that pi cannot read. pi stops with an error on a value that is not a whole number of 0 or more. */
+	const startOf = (compaction: unknown, when: string) => {
 		const block = (compaction && typeof compaction === "object" ? compaction : {}) as any;
 		// pi's defaults apply to a missing field: reserveTokens 16,384.
-		const values = blockValues({ reserveTokens: 16_384, keepRecentTokens: 20_000, ...block, modelOverrides: block.modelOverrides ?? {} }, key);
-		return compactionStart(model.contextWindow, values.reserveTokens);
+		const reserve: unknown = blockValues({ reserveTokens: 16_384, keepRecentTokens: 20_000, ...block, modelOverrides: block.modelOverrides ?? {} }, key).reserveTokens;
+		if (typeof reserve !== "number" || !Number.isSafeInteger(reserve) || reserve < 0) return `pi cannot read reserveTokens ${JSON.stringify(reserve)} ${when}`;
+		return `compaction starts at ${fmt(compactionStart(model.contextWindow, reserve))} tokens ${when}`;
 	};
-	return [`${key}: compaction starts at ${fmt(startOf(before))} tokens now, and at ${fmt(startOf(after))} tokens after the change.`];
+	const now = startOf(before, "now");
+	const later = startOf(after, "after the change");
+	// Two thresholds share one subject: "compaction starts at A tokens now, and at B tokens after the change".
+	const both = now.startsWith("compaction") && later.startsWith("compaction");
+	return [`${key}: ${now}, and ${both ? later.replace(/^compaction starts at/, "at") : later}.`];
 }
 
 /**

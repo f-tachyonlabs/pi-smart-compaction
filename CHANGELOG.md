@@ -2,6 +2,18 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
+## 0.1.1 (2026-12-06)
+
+### What changes for you
+
+- Install the new tag: `pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.1`, then run `/reload`. pi replaces the old entry. You do not need to run `apply` again.
+
+### Fixed
+
+- The `apply` and `reset` dialog no longer shows "NaN tokens" when `settings.json` has a `reserveTokens` value that is not a whole number. It says that pi cannot read the value.
+- A manual run of the release workflow is now always a dry run, also when it starts on a tag.
+- The README sentence about the lock of `settings.json` and the text about paths in `docs/measure.md` are now correct.
+
 ## 0.1.0 (2026-12-06)
 
 ### What changes for you

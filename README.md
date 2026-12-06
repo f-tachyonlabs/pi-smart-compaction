@@ -5,7 +5,7 @@ Better compaction for the [pi](https://github.com/earendil-works/pi) coding agen
 ## Quick start
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.0
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.1
 /reload
 /smart-compaction
 ```
@@ -38,7 +38,7 @@ The threshold is the only part that changes a file. Run:
 2. It shows a dialog with the threshold of the current model before and after, the counts of new, changed, and removed values, and the first 20 values that change. The full list goes to `<agent dir>/backups/settings.json.smart-compaction-changes-<time>.txt`.
 3. If you select Yes, it writes `settings.json` with a backup (`<agent dir>/backups/settings.json.<time>.smart-compaction`), and records the change in `<agent dir>/smart-compaction-state.json`. Then the session reloads, and the result shows after the reload.
 
-Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`) and reads the file again under the lock, so the two writes do not overlap. If the file changed after the dialog, the command stops and changes nothing.
+Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`) and reads the file again under the lock, so the two writes do not overlap. If the compaction settings changed after the dialog, the command stops and changes nothing. A change of another key stays, and the write goes on.
 
 In print mode (`pi -p`), there is no dialog. The command prints the changes and stops. Run `/smart-compaction apply --yes` to write them.
 
@@ -54,7 +54,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 
 <!-- sample: status -->
 ```
-smart-compaction 0.1.0: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+smart-compaction 0.1.1: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
 ```
 
@@ -268,7 +268,7 @@ Do not install two packages that register the `compact_context` tool:
 
 ## Upgrade
 
-The install line has a version tag, for example `@v0.1.0`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+The install line has a version tag, for example `@v0.1.1`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
 
 ```
 pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v<new version>

@@ -2,7 +2,7 @@
 
 `pi-compaction-measure` reads pi session files and shows the compactions in them: who wrote the summary, the size before and after, the cost, and how often the model read a file again after the compaction removed it.
 
-The tool reads local files only. It makes no network request, and it prints no summary text. The `--json` output has the path of each session file. The table shows only the folder that the run read (with `~` for the home folder), and the messages on stderr name only the files and folders that they are about.
+The tool reads local files only. It makes no network request, and it prints no summary text. The `--json` output has the path of each session file. The table header names the session folder when you give no path (with `~` for the home folder), and "the given paths" when you give paths. The messages on stderr name only the files and folders that they are about.
 
 ## Install
 
