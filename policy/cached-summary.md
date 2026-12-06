@@ -9,4 +9,6 @@ Use these headings in this order: "## Goal", "## Constraints & Preferences", "##
 What the summary must keep (the keep text of compact_context):
 {{keep}}
 
+Copy each command and each path of the keep text exactly.
+
 {{summaryInstructions}}

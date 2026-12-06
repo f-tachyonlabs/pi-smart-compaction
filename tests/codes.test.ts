@@ -80,7 +80,7 @@ describe("user-facing warnings end with a fix line and a code", () => {
 			const policy = loadPolicy(d);
 			expect(lastLine(policy.error)).toBe(`Fix ${join(d, "config.json")}. (SC_POLICY_FILE)`);
 			expect(policy.error).toContain("The built-in policy applies.");
-			const texts = loadTexts(d);
+			const texts = loadTexts(d, "plain");
 			expect(texts.errors.every((e: string) => e.endsWith(` (SC_TEXT_FILE)`))).toBe(true);
 			const trigger = loadTriggerTexts(d);
 			expect(trigger.error.endsWith(" (SC_TEXT_FILE)")).toBe(true);

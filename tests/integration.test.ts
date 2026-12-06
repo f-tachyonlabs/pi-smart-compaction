@@ -224,7 +224,7 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		expect(run.summaries.length).toBeGreaterThan(0);
 		for (const summary of run.summaries) {
 			expect(summary).toContain("KEEP-X");
-			expect(summary).toContain("Write this summary in ASD-STE100");
+			expect(summary).toContain("Size limit: write ");
 		}
 
 		// S5 sees the summary, and the big tool results are gone.
@@ -264,7 +264,7 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		// The summary requests include the turn-prefix summary. Each request gets the keep text and the summary instructions.
 		for (const summary of run.summaries) {
 			expect(summary).toContain("KEEP-B");
-			expect(summary).toContain("Write this summary in ASD-STE100");
+			expect(summary).toContain("Size limit: write ");
 		}
 
 		expect(run.requests).toHaveLength(3);

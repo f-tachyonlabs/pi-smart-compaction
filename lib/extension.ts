@@ -1,5 +1,7 @@
 // The extension logic of pi-smart-compaction. The entry file (extensions/smart-compaction.ts) gives the pi functions
 // as dependencies, so that bun can test this file without pi.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { CODES, scText } from "./codes.ts";
 import { USAGE, runCommand } from "./command.ts";
 import {
@@ -10,7 +12,7 @@ import {
 	summaryWordLimit,
 } from "./policy.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
-import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
+import { type Deps, type ExtensionState, type Marker, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
 import { loadUserConfig, switchReason } from "./switches.ts";
 import { loadTexts, loadTriggerTexts } from "./texts.ts";
@@ -20,12 +22,23 @@ export { isVirtualModel };
 export type { Deps, ExtensionState, SettingsManagerLike } from "./shared.ts";
 export { RETRY_NOTE, capThinking, carryFileLists, mergeInstructions, pickThinking } from "./summary.ts";
 
+/** The version in <pkgDir>/package.json, or "unknown". */
+function packageVersion(pkgDir: string): string {
+	try {
+		const version = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")).version;
+		return typeof version === "string" ? version : "unknown";
+	} catch {
+		return "unknown";
+	}
+}
+
 /** Register the handlers and the /smart-compaction command (lib/command.ts). */
 export function register(pi: any, deps: Deps): ExtensionState {
-	const texts = loadTexts(deps.pkgDir);
 	const loaded = loadPolicy(deps.pkgDir);
 	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy);
 	const { switches, sources, policy } = user;
+	const texts = loadTexts(deps.pkgDir, switches.style);
+	const marker: Marker = { version: packageVersion(deps.pkgDir), style: switches.style };
 	const summaryOff = switches.summary === "off";
 	const reasoningKeep = switches.reasoning === "keep";
 	const reason = (name: Parameters<typeof switchReason>[2]) => switchReason(switches, sources, name);
@@ -76,8 +89,8 @@ export function register(pi: any, deps: Deps): ExtensionState {
 	 * Write a summary through writeSummary. The policy text is the summary text, or undefined when the summary switch is off.
 	 * The summary hook and the compact_context tool use this closure. An error goes to the caller.
 	 */
-	const summarize = async (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) =>
-		writeSummary(
+	const summarize = async (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) => {
+		const result = await writeSummary(
 			{
 				preparation,
 				branchEntries,
@@ -102,6 +115,9 @@ export function register(pi: any, deps: Deps): ExtensionState {
 				},
 			},
 		);
+		// pi keeps the details of an extension compaction. The marker tells pi-compaction-measure the package and the style.
+		return { ...result, details: { ...(result.details ?? {}), smartCompaction: marker } };
+	};
 
 	// The context notes and the compact_context tool. The trigger switch "off" turns them off.
 	if (switches.trigger === "off") {
@@ -117,6 +133,7 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			settingsFor,
 			warnOnce,
 			summarize,
+			marker,
 			loadPrepareCompaction: deps.loadPrepareCompaction,
 			// The cached summary of compact_context. The first reason that applies turns it off.
 			cached: {

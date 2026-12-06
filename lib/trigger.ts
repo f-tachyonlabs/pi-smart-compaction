@@ -25,7 +25,7 @@ import {
 	percentOf,
 	toolMinimum,
 } from "./policy.ts";
-import { type CachedSummaryState, type ExtensionState, type SettingsManagerLike, isVirtualModel } from "./shared.ts";
+import { type CachedSummaryState, type ExtensionState, type Marker, type SettingsManagerLike, isVirtualModel } from "./shared.ts";
 import { capThinking, carryFileLists, errorText, pickThinking } from "./summary.ts";
 import type { TriggerTexts } from "./texts.ts";
 
@@ -83,7 +83,9 @@ export interface TriggerOptions {
 	settingsFor: (ctx: any) => SettingsManagerLike;
 	/** Show a warning one time in each session. The key names the warning. */
 	warnOnce: (ctx: any, key: string, text: string) => void;
-	/** Write a summary through the shared summary path (lib/summary.ts). */
+	/** The marker for details.smartCompaction of each compaction entry. */
+	marker: Marker;
+	/** Write a summary through the shared summary path (lib/summary.ts). The details of the result have the marker. */
 	summarize: (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) => Promise<any>;
 	/** Load prepareCompaction from the installed pi (lib/pi-internal.ts). */
 	loadPrepareCompaction?: () => Promise<PrepareCompaction>;
@@ -125,7 +127,7 @@ const withMessage = (event: any, customType: string, content: string, details?: 
 
 /** Register the handlers of the context notes and the compact_context tool. */
 export function registerTrigger(pi: any, options: TriggerOptions): void {
-	const { policy, texts, state, settingsFor, warnOnce, summarize, loadPrepareCompaction, cached } = options;
+	const { policy, texts, state, settingsFor, warnOnce, summarize, loadPrepareCompaction, cached, marker } = options;
 	/**
 	 * The highest context size since the base, in tokens. The value is undefined before the first measurement of a session and after a compaction.
 	 * The value does not decrease. The reasoning removal can make the context smaller without a compaction, and then the same note must not come again.
@@ -312,7 +314,7 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 						type: "compaction",
 						summary: attempt.text + fileListBlock(readFiles, modifiedFiles),
 						firstKeptEntryId: preparation.firstKeptEntryId,
-						details: { readFiles, modifiedFiles, summarySource: "cache" },
+						details: { readFiles, modifiedFiles, summarySource: "cache", smartCompaction: marker },
 						usage: attempt.usage,
 					};
 					const share = cacheShare(attempt.usage);

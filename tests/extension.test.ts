@@ -13,14 +13,17 @@ import {
 } from "../lib/extension.ts";
 import { summaryStatusLine } from "../lib/command.ts";
 import { SUMMARY_ENV } from "../lib/shared.ts";
-import { CACHED_SUMMARY_FALLBACK, SUMMARY_FALLBACK, TRIGGER_FALLBACK, loadTexts, loadTriggerTexts } from "../lib/texts.ts";
+import { CACHED_SUMMARY_FALLBACK, SUMMARY_PLAIN_FALLBACK, TRIGGER_FALLBACK, loadTexts, loadTriggerTexts } from "../lib/texts.ts";
 import { PI_AI, PI_PKG, fakePi } from "./fakes.ts";
 
 const PKG = join(import.meta.dir, "..");
 const PI_DIST = `${PI_PKG}/dist`;
 // The real pi-ai function. The tests check the thinking levels against real pi semantics.
 const { getSupportedThinkingLevels } = await import(`${PI_AI}/dist/models.js`);
-const SUMMARY = readFileSync(join(PKG, "policy/summary-ste.md"), "utf8").trim();
+/** The marker of each compaction entry that the package writes. */
+const MARKER = { version: JSON.parse(readFileSync(join(PKG, "package.json"), "utf8")).version, style: "plain" };
+/** The summary text of the default style (plain). */
+const SUMMARY = readFileSync(join(PKG, "policy/summary-plain.md"), "utf8").trim();
 const CACHED = readFileSync(join(PKG, "policy/cached-summary.md"), "utf8").trim();
 /** The summary text with the word limit filled in. */
 const filled = (words: string) => SUMMARY.replaceAll("{{maxWords}}", words);
@@ -133,22 +136,18 @@ function setup(options: { compact?: (...args: any[]) => any; levels?: (model: an
 }
 
 describe("texts", () => {
-	test("the built-in copies are equal to the policy files", () => {
-		expect(SUMMARY_FALLBACK).toBe(SUMMARY);
-		expect(CACHED_SUMMARY_FALLBACK).toBe(CACHED);
-	});
-
 	test("the instruction text of the cached summary", () => {
 		expect(CACHED).toBe(
-			'Stop the task for one reply. The compact_context tool asked for a compaction of this conversation. Write the summary for that compaction now.\n\nThe summary replaces the conversation up to an earlier point. The newest messages, about {{keepRecent}} tokens, stay unchanged after the summary. Give their details only when the summary needs them.\n\nDo not call tools in this reply. Do not continue the task in this reply. Write only the summary. After the compaction, you continue the task.\n\nUse these headings in this order: "## Goal", "## Constraints & Preferences", "## Progress" with "### Done", "### In Progress", and "### Blocked", "## Key Decisions", "## Next Steps", and "## Critical Context". These are the headings of the pi summary.\n\nWhat the summary must keep (the keep text of compact_context):\n{{keep}}\n\n{{summaryInstructions}}',
+			'Stop the task for one reply. The compact_context tool asked for a compaction of this conversation. Write the summary for that compaction now.\n\nThe summary replaces the conversation up to an earlier point. The newest messages, about {{keepRecent}} tokens, stay unchanged after the summary. Give their details only when the summary needs them.\n\nDo not call tools in this reply. Do not continue the task in this reply. Write only the summary. After the compaction, you continue the task.\n\nUse these headings in this order: "## Goal", "## Constraints & Preferences", "## Progress" with "### Done", "### In Progress", and "### Blocked", "## Key Decisions", "## Next Steps", and "## Critical Context". These are the headings of the pi summary.\n\nWhat the summary must keep (the keep text of compact_context):\n{{keep}}\n\nCopy each command and each path of the keep text exactly.\n\n{{summaryInstructions}}',
 		);
 	});
 
 	test("a missing instruction file of the cached summary gives the built-in copy and one error that names the file", () => {
 		const d = tmpDir();
 		mkdirSync(join(d, "policy"));
-		writeFileSync(join(d, "policy/summary-ste.md"), "Custom summary.\n");
-		const t = loadTexts(d);
+		writeFileSync(join(d, "policy/summary-plain.md"), "Custom summary.\n");
+		const t = loadTexts(d, "plain");
+		expect(t.summary).toBe("Custom summary.");
 		expect(t.cachedSummary).toBe(CACHED_SUMMARY_FALLBACK);
 		expect(t.errors).toHaveLength(1);
 		expect(t.errors[0]).toContain("cached-summary.md");
@@ -157,10 +156,12 @@ describe("texts", () => {
 	test("a missing summary file gives the built-in copy and one error that names the file", () => {
 		const d = tmpDir();
 		mkdirSync(join(d, "policy"));
-		const t = loadTexts(d);
-		expect(t.summary).toBe(SUMMARY_FALLBACK);
+		const t = loadTexts(d, "plain");
+		expect(t.summary).toBe(SUMMARY_PLAIN_FALLBACK);
 		expect(t.errors).toHaveLength(2);
-		expect(t.errors[0]).toContain("summary-ste.md");
+		expect(t.errors[0]).toContain("summary-plain.md");
+		// The STE style reads only its own file.
+		expect(loadTexts(d, "ste").errors[0]).toContain("summary-ste.md");
 		expect(t.errors[1]).toContain("cached-summary.md");
 	});
 
@@ -279,7 +280,7 @@ describe("summary", () => {
 		const { ctx, streamCalls } = fakeCtx();
 		const prep = preparation();
 		const result = await pi.emit("session_before_compact", { preparation: prep, branchEntries: [], customInstructions: "Focus on X", signal: new AbortController().signal }, ctx);
-		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000, details: { smartCompaction: MARKER } } });
 		const args = calls[0];
 		expect(args[0]).toBe(prep);
 		expect(args[1]).toBe(HAIKU);
@@ -353,7 +354,7 @@ describe("summary", () => {
 		});
 		const { ctx, notes } = fakeCtx({ model: OPUS });
 		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], customInstructions: "Focus on X", signal: new AbortController().signal }, ctx);
-		expect(result).toEqual({ compaction: { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+		expect(result).toEqual({ compaction: { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000, details: { smartCompaction: MARKER } } });
 		expect(calls).toHaveLength(2);
 		expect(calls[0][6]).toBe("medium");
 		expect(calls[1][4]).toBe(`Focus on X\n\n${filled("7,600")}\n\n${RETRY_NOTE}`);
@@ -521,7 +522,7 @@ describe("summary", () => {
 		const { pi } = setup();
 		const { ctx } = fakeCtx({ hasUI: false });
 		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
-		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000, details: { smartCompaction: MARKER } } });
 	});
 });
 

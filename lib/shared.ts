@@ -88,6 +88,14 @@ export interface CachedSummaryState {
 	lastReason?: string;
 }
 
+/** The marker in details.smartCompaction of each compaction entry that the package writes. pi-compaction-measure reads it. */
+export interface Marker {
+	/** The version of the package. */
+	version: string;
+	/** The summary style. */
+	style: "plain" | "ste";
+}
+
 /** A virtual model routes to a physical model first. pi marks it with api "pi-virtual". */
 export function isVirtualModel(model: { api?: string } | undefined): boolean {
 	return model?.api === "pi-virtual";

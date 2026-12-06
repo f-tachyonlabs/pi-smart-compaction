@@ -12,6 +12,8 @@ import { NOTE_TYPE, STATUS_KEY, TOOL_MESSAGE_TYPE, TOOL_NAME, crossedNote, fillT
 import { PI_AI, PI_PKG, addRound, branchFixture, fakePi } from "./fakes.ts";
 
 const PKG = join(import.meta.dir, "..");
+/** The marker of each compaction entry that the package writes. The default style is plain. */
+const MARKER = { version: JSON.parse(readFileSync(join(PKG, "package.json"), "utf8")).version, style: "plain" };
 // The real pi-ai function, for the dependencies of register().
 const { getSupportedThinkingLevels } = await import(`${PI_AI}/dist/models.js`);
 // The real pi function, for the dependencies of register().
@@ -405,7 +407,8 @@ describe("notes", () => {
 });
 
 // The summary text with the word limit of a 1,000,000 window.
-const SUMMARY_7600 = readFileSync(join(PKG, "policy/summary-ste.md"), "utf8").trim().replaceAll("{{maxWords}}", "7,600");
+/** The summary text of the default style (plain) for a 1M window. */
+const SUMMARY_7600 = readFileSync(join(PKG, "policy/summary-plain.md"), "utf8").trim().replaceAll("{{maxWords}}", "7,600");
 /** The pi error text when a summary hits the output token cap (compaction.js, getSummarizationFailure). */
 const CAP = "Summarization failed: generation hit the token cap and the summary is incomplete";
 // claude-opus-5-5 cannot turn thinking off. Its lowest supported level is "low".
@@ -433,7 +436,7 @@ const compactionEntry = (firstKeptEntryId: string) => ({
 	type: "compaction",
 	summary: "S",
 	firstKeptEntryId,
-	details: { readFiles: [], modifiedFiles: [] },
+	details: { readFiles: [], modifiedFiles: [], smartCompaction: MARKER },
 	usage: U,
 });
 /** The message of the error of a call that must fail. */
@@ -787,6 +790,13 @@ describe("tool", () => {
 		expect(calls[0][4]).toBe("KEEP-X");
 	});
 
+	test("the STE style: the compaction entry of the tool has the ste marker", async () => {
+		const { execute, size, step } = await toolSetup({ env: { PI_SMART_COMPACTION_STYLE: "ste" } });
+		size(200_000);
+		await execute();
+		expect((await step(200_000)).entries[0].details.smartCompaction).toEqual({ ...MARKER, style: "ste" });
+	});
+
 	test("the file lists of an earlier compaction of the tool reach the summary request", async () => {
 		const { calls, execute, size, sm, step } = await toolSetup();
 		sm.appendCompaction("S0", sm.getBranch()[9].id, 5000, { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] }, true, undefined);
@@ -965,7 +975,7 @@ describe("cached summary", () => {
 					type: "compaction",
 					summary: SUMMARY_TEXT + FILE_BLOCK,
 					firstKeptEntryId: c.branch[9].id,
-					details: { readFiles: ["f1", "f2", "f3"], modifiedFiles: [], summarySource: "cache" },
+					details: { readFiles: ["f1", "f2", "f3"], modifiedFiles: [], summarySource: "cache", smartCompaction: MARKER },
 					usage: CACHED_USAGE,
 				},
 			],
@@ -1103,7 +1113,13 @@ describe("cached summary", () => {
 					type: "compaction",
 					summary: "S",
 					firstKeptEntryId: c.branch[9].id,
-					details: { readFiles: [], modifiedFiles: [], summarySource: "pi", cachedAttempt: { reason: "the reply called a tool", usage: charged } },
+					details: {
+						readFiles: [],
+						modifiedFiles: [],
+						summarySource: "pi",
+						cachedAttempt: { reason: "the reply called a tool", usage: charged },
+						smartCompaction: MARKER,
+					},
 					usage: addUsage(U, charged),
 				},
 			],
@@ -1161,7 +1177,7 @@ describe("cached summary", () => {
 		const c = await cachedSetup({ answer: () => reply({ content: [], stopReason: "error", errorMessage: "boom", usage: ZERO }) });
 		await c.capture();
 		const result = await c.run();
-		expect(result.entries[0].details).toEqual({ readFiles: [], modifiedFiles: [] });
+		expect(result.entries[0].details).toEqual({ readFiles: [], modifiedFiles: [], smartCompaction: MARKER });
 		expect(c.state.cachedSummary?.mode).toBe("on");
 	});
 
