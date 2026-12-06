@@ -1,1 +1,264 @@
-fn main() {}
+//! pi-compaction-measure: measure the compactions in pi session files.
+//!
+//! The tool reads local files only. It makes no network request, and it prints no summary text.
+//! File paths appear only in the --json output and in the header line (the folder only).
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Parser;
+use pi_compaction_measure::compaction::{compaction_values, tool_call_values, CompactionValues};
+use pi_compaction_measure::groups::group_values;
+use pi_compaction_measure::output::{session_json, table};
+use pi_compaction_measure::reader::read_session;
+use pi_compaction_measure::session::session_values;
+
+const NAME: &str = "pi-compaction-measure";
+
+/// Measure the compactions in pi session files: summary sources, sizes, costs, and re-reads after each compaction.
+#[derive(Parser)]
+#[command(name = NAME, version, about)]
+struct Args {
+    /// Give one JSON object for each session file, one on each line, and no table.
+    #[arg(long)]
+    json: bool,
+    /// Use only the compactions on this day or later (YYYY-MM-DD).
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+    since: Option<String>,
+    /// Use only the compactions on this day or earlier (YYYY-MM-DD).
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+    until: Option<String>,
+    /// Session files, or folders to search for *.jsonl files. The default is PI_CODING_AGENT_SESSION_DIR, else the sessions
+    /// folder of the pi agent directory (PI_CODING_AGENT_DIR, else ~/.pi/agent).
+    paths: Vec<PathBuf>,
+}
+
+/// Accept only a date of the form YYYY-MM-DD.
+fn parse_date(value: &str) -> Result<String, String> {
+    let ok = value.len() == 10
+        && value.char_indices().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && (1..=12).contains(&value[5..7].parse::<u32>().unwrap_or(0))
+        && (1..=31).contains(&value[8..10].parse::<u32>().unwrap_or(0));
+    if ok {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("\"{value}\" is not a date of the form YYYY-MM-DD"))
+    }
+}
+
+/// The home folder, from HOME (or USERPROFILE on Windows).
+fn home() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Replace a "~" or "~/" at the start of a path with the home folder, as pi does.
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return home().unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        if let Some(h) = home() {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// A non-empty environment variable.
+fn env_value(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The pi agent directory: PI_CODING_AGENT_DIR, else ~/.pi/agent.
+fn agent_dir() -> PathBuf {
+    match env_value("PI_CODING_AGENT_DIR") {
+        Some(dir) => expand_tilde(&dir),
+        None => home().unwrap_or_default().join(".pi").join("agent"),
+    }
+}
+
+/// Add each *.jsonl file under a folder, in name order. A link to a folder is not followed, so a loop cannot occur.
+fn collect_folder(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read.filter_map(Result::ok).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_folder(&path, files);
+        } else if path.extension().is_some_and(|e| e == "jsonl")
+            && fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            files.push(path);
+        }
+    }
+}
+
+/// The session files of the given paths. A file is used as it is; a folder is searched.
+fn collect(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_folder(path, &mut files);
+        } else if path.is_file() {
+            files.push(path.clone());
+        }
+    }
+    files
+}
+
+/// True when the two paths name the same folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The sessionDir of <agent dir>/settings.json, when the file has one. A relative path resolves from the working directory.
+fn settings_session_dir(agent: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(agent.join("settings.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = value
+        .get("sessionDir")?
+        .as_str()
+        .filter(|d| !d.is_empty())?;
+    let path = expand_tilde(dir);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        env::current_dir().ok()?.join(path)
+    })
+}
+
+/// The time of a compaction is in the range of --since and --until. Without a time, it is in the range only without a range.
+fn in_range(c: &CompactionValues, since: Option<&str>, until: Option<&str>) -> bool {
+    if since.is_none() && until.is_none() {
+        return true;
+    }
+    let Some(time) = c.time.as_deref() else {
+        return false;
+    };
+    since.is_none_or(|s| time >= s)
+        && until.is_none_or(|u| time.get(..10).is_some_and(|day| day <= u))
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let stderr = |text: String| eprintln!("{NAME}: {text}");
+
+    // The input: the given paths, else the session folder of pi.
+    let given = !args.paths.is_empty();
+    let (inputs, label) = if given {
+        (args.paths.clone(), "the given paths".to_owned())
+    } else {
+        let folder = match env_value("PI_CODING_AGENT_SESSION_DIR") {
+            Some(dir) => expand_tilde(&dir),
+            None => {
+                let agent = agent_dir();
+                let folder = agent.join("sessions");
+                // pi uses the sessionDir of settings.json when the variable is not set. Then this run reads another folder.
+                if let Some(dir) = settings_session_dir(&agent).filter(|d| !same_folder(d, &folder))
+                {
+                    stderr(format!(
+                        "settings.json sets sessionDir to {}, but this run read {}.",
+                        dir.display(),
+                        folder.display()
+                    ));
+                    eprintln!("Run: {NAME} {} (SC_MEASURE_SESSION_DIR)", dir.display());
+                }
+                folder
+            }
+        };
+        let label = folder.display().to_string();
+        (vec![folder], label)
+    };
+
+    let files = collect(&inputs);
+    if files.is_empty() {
+        let searched: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
+        stderr(format!("no session files in {}.", searched.join(", ")));
+        eprintln!("Pass a folder, or set PI_CODING_AGENT_SESSION_DIR. (SC_MEASURE_NO_SESSIONS)");
+        return ExitCode::from(2);
+    }
+
+    let mut stdout = io::stdout().lock();
+    let mut sessions = Vec::new();
+    for file in &files {
+        let name = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let (recs, skipped) = match read_session(file) {
+            Ok(read) => read,
+            Err(err) => {
+                stderr(format!("cannot read {name}: {err}."));
+                continue;
+            }
+        };
+        if skipped > 0 {
+            let lines = if skipped == 1 {
+                "line that is"
+            } else {
+                "lines that are"
+            };
+            stderr(format!(
+                "skipped {skipped} {lines} not valid JSON in {name}."
+            ));
+        }
+        let compactions: Vec<CompactionValues> = compaction_values(&recs)
+            .into_iter()
+            .filter(|c| in_range(c, args.since.as_deref(), args.until.as_deref()))
+            .collect();
+        if args.json {
+            let line = session_json(
+                file,
+                &session_values(&recs),
+                &compactions,
+                &tool_call_values(&recs),
+            );
+            if writeln!(stdout, "{line}").is_err() {
+                return ExitCode::SUCCESS;
+            }
+        }
+        sessions.push(compactions);
+    }
+    if args.json {
+        return ExitCode::SUCCESS;
+    }
+
+    let items: Vec<(usize, &CompactionValues)> = sessions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, cs)| cs.iter().map(move |c| (i, c)))
+        .collect();
+    let header = format!(
+        "Sessions: {} in {}. Compactions: {}.",
+        plural(sessions.len(), "file", "files"),
+        label,
+        items.len()
+    );
+    // A closed stdout (for example "| head") is not an error.
+    let _ = write!(stdout, "{}", table(&group_values(&items), &header));
+    ExitCode::SUCCESS
+}
