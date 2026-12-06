@@ -53,7 +53,8 @@ pub fn table(groups: &[GroupValues], header: &str) -> String {
                 if g.median_words.fract() == 0.0 {
                     thousands(g.median_words as u64)
                 } else {
-                    format!("{:.1}", g.median_words)
+                    // The median of whole numbers: the fraction is .5.
+                    format!("{}.5", thousands(g.median_words.trunc() as u64))
                 },
                 thousands(g.mean_tokens_before.round() as u64),
                 g.mean_reduction
