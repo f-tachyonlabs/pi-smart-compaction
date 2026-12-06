@@ -1,7 +1,8 @@
 // Names that lib/extension.ts and lib/command.ts both use.
 import type { PrepareCompaction } from "./pi-internal.ts";
-import type { EffectiveCompaction } from "./policy.ts";
+import type { EffectiveCompaction, Policy } from "./policy.ts";
 import type { ReasoningCounts } from "./reasoning.ts";
+import type { SwitchName, SwitchSource, Switches } from "./switches.ts";
 
 /** The name of the package. The command, the status key, and the message prefix use it. */
 export const PACKAGE_ID = "smart-compaction";
@@ -47,20 +48,20 @@ export interface Deps {
 
 /** The state that the /smart-compaction command reads. */
 export interface ExtensionState {
-	/** True when PI_SMART_COMPACTION_SUMMARY=off. */
-	summaryOff: boolean;
-	/** True when PI_SMART_COMPACTION_REASONING=keep. */
-	reasoningKeep?: boolean;
+	/** The switch values from env, from smart-compaction.json, or the defaults (lib/switches.ts). */
+	switches: Switches;
+	/** The source of each switch value. */
+	switchSources: Record<SwitchName, SwitchSource>;
+	/** The policy: config.json of the package, with the policy keys of smart-compaction.json over it. Each reader uses this value. */
+	policy: Policy;
 	/** The counts of the reasoning removal in this session. */
 	reasoning?: ReasoningCounts;
-	/** True when PI_SMART_COMPACTION_TRIGGER=off. */
-	triggerOff?: boolean;
 	/**
 	 * The state of the compact_context tool:
 	 * - "loading": the load of prepareCompaction did not end yet.
 	 * - "on": the load succeeded.
 	 * - "not available": the load failed, or the entry file gave no loader. toolReason gives the reason.
-	 * - "off": PI_SMART_COMPACTION_TRIGGER=off. The extension registered no tool and started no load.
+	 * - "off": the trigger switch is off. The extension registered no tool and started no load.
 	 */
 	tool?: "on" | "off" | "loading" | "not available";
 	/** The reason when tool is "not available": "the compaction module of pi did not load: {error}", or "the entry file gave no loader". */

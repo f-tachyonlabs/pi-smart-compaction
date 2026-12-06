@@ -364,11 +364,11 @@ describe("notes", () => {
 		const off = setup({ env: { [TRIGGER_ENV]: "off" }, load: spy("off") });
 		expect(off.pi.handlers.turn_end).toBeUndefined();
 		expect(off.pi.tools.compact_context).toBeUndefined();
-		expect(off.state.triggerOff).toBe(true);
+		expect(off.state.switches.trigger).toBe("off");
 		expect(off.state.tool).toBe("off");
 		const other = setup({ env: { [TRIGGER_ENV]: "1" }, load: spy("on") });
 		expect(other.pi.handlers.turn_end).toHaveLength(1);
-		expect(other.state.triggerOff).toBe(false);
+		expect(other.state.switches.trigger).toBe("on");
 		// The load starts after a microtask. After the wait, a load of the first setup would be in the list too.
 		await other.state.toolLoad;
 		expect(loads).toEqual(["on"]);

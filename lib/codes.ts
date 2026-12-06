@@ -9,8 +9,14 @@ export const CODES = {
 	SC_SETTINGS_LOAD: { meaning: "pi cannot load the compaction settings.", fix: "Fix settings.json. pi uses its defaults until then." },
 	SC_NEEDS_YES: { meaning: "The command has no UI for the confirmation, and --yes is missing.", fix: "Run /smart-compaction {sub} --yes to write these changes." },
 	SC_NO_STATE: { meaning: "reset found no earlier apply.", fix: "No action needed: apply did not change this agent directory." },
-	SC_POLICY_FILE: { meaning: "config.json or smart-compaction.json is not valid.", fix: "Fix {file}. The default values apply until then." },
-	SC_SWITCH_VALUE: { meaning: "A switch has an unknown value.", fix: "Use one of: {values}. The default applies until then." },
+	SC_POLICY_FILE: {
+		meaning: "config.json or smart-compaction.json is not valid. The message tells which values apply until you fix the file.",
+		fix: "Fix {file}.",
+	},
+	SC_SWITCH_VALUE: {
+		meaning: "A switch has an unknown value. The package ignores the value: the next source (the file, then the default) applies.",
+		fix: "Use one of: {values}.",
+	},
 	SC_TEXT_FILE: { meaning: "A text file of the package is missing or not valid.", fix: "Install the package again. The built-in text applies." },
 	SC_DRIFT: {
 		meaning: "After the opt-in, the threshold of a model differs from the policy.",

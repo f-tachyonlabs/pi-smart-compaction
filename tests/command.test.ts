@@ -7,6 +7,7 @@ import { register } from "../lib/extension.ts";
 import { DEFAULT_POLICY, type ModelInfo, blockValues, buildCompactionBlock } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import type { ExtensionState } from "../lib/shared.ts";
+import { DEFAULT_SWITCHES, type SwitchName } from "../lib/switches.ts";
 import { fakePi } from "./fakes.ts";
 
 const PKG = join(import.meta.dir, "..");
@@ -84,14 +85,19 @@ function deps(dir: string, printed: string[] = []) {
 
 /** A state with each part on, as register() gives it after a successful load. */
 const onState = (over: Partial<ExtensionState> = {}): ExtensionState => ({
-	summaryOff: false,
-	triggerOff: false,
+	switches: { ...DEFAULT_SWITCHES },
+	switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default" },
+	policy: DEFAULT_POLICY,
 	tool: "on",
-	reasoningKeep: false,
 	reasoning: newReasoningCounts(),
 	cachedSummary: { mode: "on", cache: 0, fallback: 0 },
 	...over,
 });
+/** A state where a variable sets one switch. */
+const envState = (name: SwitchName, value: string, over: Partial<ExtensionState> = {}) => {
+	const state = onState(over);
+	return { ...state, switches: { ...state.switches, [name]: value }, switchSources: { ...state.switchSources, [name]: "env" } } as ExtensionState;
+};
 /** The trigger lines when no model has a valid window. */
 const NO_MODEL = ["Context notes: none (no model with a valid window).", "compact_context: not available (no model with a valid window)."];
 
@@ -129,9 +135,13 @@ describe("status lines", () => {
 
 	test("trigger lines: the switch, no model, a window that is not valid, a virtual model, and compaction off", () => {
 		const off = ["Context notes: off (PI_SMART_COMPACTION_TRIGGER=off).", "compact_context: off (PI_SMART_COMPACTION_TRIGGER=off)."];
-		expect(lines({ triggerOff: true, tool: "off" }, HAIKU, EFF)).toEqual(off);
+		const offState = envState("trigger", "off", { tool: "off" });
+		expect(triggerStatusLines(offState, HAIKU, EFF, DEFAULT_POLICY)).toEqual(off);
 		// The first case that applies gives the lines.
-		expect(lines({ triggerOff: true, tool: "off" }, undefined, undefined)).toEqual(off);
+		expect(triggerStatusLines(offState, undefined, undefined, DEFAULT_POLICY)).toEqual(off);
+		// The file can set the switch too. The line names the file key.
+		const fileState = { ...offState, switchSources: { ...offState.switchSources, trigger: "file" } } as ExtensionState;
+		expect(triggerStatusLines(fileState, HAIKU, EFF, DEFAULT_POLICY)[0]).toBe('Context notes: off ("trigger": "off" in smart-compaction.json).');
 		expect(lines({}, undefined, undefined)).toEqual(NO_MODEL);
 		expect(lines({}, HAIKU, undefined)).toEqual(NO_MODEL);
 		for (const contextWindow of [0, -1, 1.5, Number.NaN]) expect(lines({}, { ...HAIKU, contextWindow }, EFF)).toEqual(NO_MODEL);
@@ -170,7 +180,7 @@ describe("status lines", () => {
 	});
 
 	test("reasoning line: keep, zero counts, and counts with the reasons", () => {
-		expect(reasoningStatusLine(onState({ reasoningKeep: true }))).toBe("Reasoning removal: off (PI_SMART_COMPACTION_REASONING=keep).");
+		expect(reasoningStatusLine(envState("reasoning", "keep"))).toBe("Reasoning removal: off (PI_SMART_COMPACTION_REASONING=keep).");
 		const zero =
 			"Reasoning removal: on (anthropic-messages only). This session: 0 requests with a removal, 0 removed blocks, 0 extra markers, 0 sent unchanged.";
 		expect(reasoningStatusLine(onState())).toBe(zero);

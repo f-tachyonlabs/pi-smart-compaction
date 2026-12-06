@@ -10,17 +10,9 @@ import {
 	summaryWordLimit,
 } from "./policy.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
-import {
-	CACHED_SUMMARY_ENV,
-	type Deps,
-	type ExtensionState,
-	PACKAGE_ID,
-	REASONING_ENV,
-	SUMMARY_ENV,
-	TRIGGER_ENV,
-	isVirtualModel,
-} from "./shared.ts";
+import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
+import { loadUserConfig, switchReason } from "./switches.ts";
 import { loadTexts, loadTriggerTexts } from "./texts.ts";
 import { registerTrigger } from "./trigger.ts";
 
@@ -30,14 +22,15 @@ export { RETRY_NOTE, capThinking, carryFileLists, mergeInstructions, pickThinkin
 
 /** Register the handlers and the /smart-compaction command (lib/command.ts). */
 export function register(pi: any, deps: Deps): ExtensionState {
-	const summaryOff = (deps.env ?? process.env)[SUMMARY_ENV] === "off";
-	const reasoningKeep = (deps.env ?? process.env)[REASONING_ENV] === "keep";
-	const triggerOff = (deps.env ?? process.env)[TRIGGER_ENV] === "off";
-	const cachedOff = (deps.env ?? process.env)[CACHED_SUMMARY_ENV] === "off";
 	const texts = loadTexts(deps.pkgDir);
 	const loaded = loadPolicy(deps.pkgDir);
-	const loadErrors = [...texts.errors, ...(loaded.error ? [loaded.error] : [])];
-	const state: ExtensionState = { summaryOff, reasoningKeep, reasoning: newReasoningCounts(), triggerOff };
+	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy);
+	const { switches, sources, policy } = user;
+	const summaryOff = switches.summary === "off";
+	const reasoningKeep = switches.reasoning === "keep";
+	const reason = (name: Parameters<typeof switchReason>[2]) => switchReason(switches, sources, name);
+	const loadErrors = [...texts.errors, ...(loaded.error ? [loaded.error] : []), ...user.warnings];
+	const state: ExtensionState = { switches, switchSources: sources, policy, reasoning: newReasoningCounts() };
 	const warnedModels = new Set<string>();
 	let errorsShown = false;
 	/** The keys of the warnings that warnOnce showed in this session. */
@@ -56,7 +49,7 @@ export function register(pi: any, deps: Deps): ExtensionState {
 		state.reasoning = newReasoningCounts();
 	});
 
-	// Remove the old reasoning from each Anthropic request. PI_SMART_COMPACTION_REASONING=keep turns it off.
+	// Remove the old reasoning from each Anthropic request. The reasoning switch "keep" turns it off.
 	if (!reasoningKeep) {
 		pi.on("before_provider_request", (event: any, ctx: any) => {
 			if (ctx?.model?.api !== "anthropic-messages") return;
@@ -77,10 +70,10 @@ export function register(pi: any, deps: Deps): ExtensionState {
 
 	/** The summary instructions, with the word limit for the window of the model. */
 	const summaryText = (model: any) =>
-		texts.summary.replaceAll("{{maxWords}}", summaryWordLimit(model?.contextWindow, loaded.policy).toLocaleString("en-US"));
+		texts.summary.replaceAll("{{maxWords}}", summaryWordLimit(model?.contextWindow, policy).toLocaleString("en-US"));
 
 	/**
-	 * Write a summary through writeSummary. The policy text is the summary text, or undefined when PI_SMART_COMPACTION_SUMMARY=off.
+	 * Write a summary through writeSummary. The policy text is the summary text, or undefined when the summary switch is off.
 	 * The summary hook and the compact_context tool use this closure. An error goes to the caller.
 	 */
 	const summarize = async (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) =>
@@ -110,15 +103,15 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			},
 		);
 
-	// The context notes and the compact_context tool. PI_SMART_COMPACTION_TRIGGER=off turns them off.
-	if (triggerOff) {
+	// The context notes and the compact_context tool. The trigger switch "off" turns them off.
+	if (switches.trigger === "off") {
 		state.tool = "off";
-		state.cachedSummary = { mode: "off", offReason: `${TRIGGER_ENV}=off`, cache: 0, fallback: 0 };
+		state.cachedSummary = { mode: "off", offReason: reason("trigger"), cache: 0, fallback: 0 };
 	} else {
 		const trigger = loadTriggerTexts(deps.pkgDir);
 		if (trigger.error) loadErrors.push(trigger.error);
 		registerTrigger(pi, {
-			policy: loaded.policy,
+			policy,
 			texts: trigger.texts,
 			state,
 			settingsFor,
@@ -127,13 +120,14 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			loadPrepareCompaction: deps.loadPrepareCompaction,
 			// The cached summary of compact_context. The first reason that applies turns it off.
 			cached: {
-				offReason: cachedOff
-					? `${CACHED_SUMMARY_ENV}=off`
-					: summaryOff
-						? `${SUMMARY_ENV}=off`
-						: deps.convertToLlm === undefined
-							? "the entry file gave no convertToLlm"
-							: undefined,
+				offReason:
+					switches.cachedSummary === "off"
+						? reason("cachedSummary")
+						: summaryOff
+							? reason("summary")
+							: deps.convertToLlm === undefined
+								? "the entry file gave no convertToLlm"
+								: undefined,
 				template: texts.cachedSummary,
 				summaryText,
 				convertToLlm: deps.convertToLlm,
@@ -189,7 +183,7 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			return;
 		}
 		const promptTokens = Math.round((ctx.getSystemPrompt?.() ?? "").length / 4);
-		for (const warning of policyWarnings(key, model.contextWindow, effective, promptTokens, loaded.policy)) {
+		for (const warning of policyWarnings(key, model.contextWindow, effective, promptTokens, policy)) {
 			ctx.ui.notify(warning, "warning");
 		}
 	};

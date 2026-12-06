@@ -7,7 +7,6 @@ import {
 	type Policy,
 	compactionStart,
 	isValidWindow,
-	loadPolicy,
 	modelValues,
 	noteValues,
 	percentOf,
@@ -15,15 +14,8 @@ import {
 	toolMinimum,
 } from "./policy.ts";
 import { newReasoningCounts } from "./reasoning.ts";
-import {
-	type Deps,
-	type ExtensionState,
-	PACKAGE_ID,
-	REASONING_ENV,
-	SUMMARY_ENV,
-	TRIGGER_ENV,
-	isVirtualModel,
-} from "./shared.ts";
+import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
+import { switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
 
@@ -61,7 +53,9 @@ export async function runApply(ctx: any, deps: Deps): Promise<string[]> {
 
 /** The status line of the summary instructions. PI_SMART_COMPACTION_SUMMARY=off turns them off. */
 export function summaryStatusLine(state: ExtensionState): string {
-	if (state.summaryOff) return `Summary instructions: off (${SUMMARY_ENV}=off). pi writes its default summaries.`;
+	if (state.switches.summary === "off") {
+		return `Summary instructions: off (${switchReason(state.switches, state.switchSources, "summary")}). pi writes its default summaries.`;
+	}
 	return "Summary instructions: on (compaction and branch summaries).";
 }
 
@@ -70,7 +64,10 @@ export function summaryStatusLine(state: ExtensionState): string {
  * effective holds the compaction settings of pi for the model. The notes and the tool minimum use the threshold of pi.
  */
 export function triggerStatusLines(state: ExtensionState, model: any, effective: EffectiveCompaction | undefined, policy: Policy): string[] {
-	if (state.triggerOff) return [`Context notes: off (${TRIGGER_ENV}=off).`, `compact_context: off (${TRIGGER_ENV}=off).`];
+	if (state.switches.trigger === "off") {
+		const why = switchReason(state.switches, state.switchSources, "trigger");
+		return [`Context notes: off (${why}).`, `compact_context: off (${why}).`];
+	}
 	if (!model || !effective || !isValidWindow(model.contextWindow)) {
 		return ["Context notes: none (no model with a valid window).", "compact_context: not available (no model with a valid window)."];
 	}
@@ -93,7 +90,7 @@ export function triggerStatusLines(state: ExtensionState, model: any, effective:
 
 /** The status line of the reasoning removal, with the counts of this session. PI_SMART_COMPACTION_REASONING=keep turns the removal off. */
 export function reasoningStatusLine(state: ExtensionState): string {
-	if (state.reasoningKeep) return `Reasoning removal: off (${REASONING_ENV}=keep).`;
+	if (state.switches.reasoning === "keep") return `Reasoning removal: off (${switchReason(state.switches, state.switchSources, "reasoning")}).`;
 	const counts = state.reasoning ?? newReasoningCounts();
 	const reasons = Object.keys(counts.unchanged).sort();
 	const unchanged = reasons.reduce((sum, reason) => sum + counts.unchanged[reason], 0);
@@ -117,7 +114,7 @@ export function cachedSummaryStatusLine(state: ExtensionState): string {
  * the compact_context tool, the cached summary, and registry drift.
  */
 export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[] {
-	const { policy } = loadPolicy(deps.pkgDir);
+	const policy = state.policy;
 	const version = readJson(join(deps.pkgDir, "package.json")).version ?? "?";
 	const lines = [`${PACKAGE_ID} ${version}`, summaryStatusLine(state), reasoningStatusLine(state)];
 	let settings: ReturnType<Deps["SettingsManager"]["create"]>;

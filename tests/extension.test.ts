@@ -607,8 +607,8 @@ describe("opt-out (PI_SMART_COMPACTION_SUMMARY=off)", () => {
 	});
 
 	test("the state records the switch", () => {
-		expect(setup({ env: off }).state.summaryOff).toBe(true);
-		expect(setup({ env: { [SUMMARY_ENV]: "1" } }).state.summaryOff).toBe(false);
+		expect(setup({ env: off }).state.switches.summary).toBe("off");
+		expect(setup({ env: { [SUMMARY_ENV]: "1" } }).state.switches.summary).toBe("on");
 	});
 
 	test("session_before_compact returns nothing, so pi makes its default summary", async () => {
@@ -625,8 +625,8 @@ describe("opt-out (PI_SMART_COMPACTION_SUMMARY=off)", () => {
 	});
 
 	test("the status line says that the summary instructions are off", () => {
-		expect(summaryStatusLine({ summaryOff: true })).toBe("Summary instructions: off (PI_SMART_COMPACTION_SUMMARY=off). pi writes its default summaries.");
-		expect(summaryStatusLine({ summaryOff: false })).toBe("Summary instructions: on (compaction and branch summaries).");
+		expect(summaryStatusLine(setup({ env: off }).state)).toBe("Summary instructions: off (PI_SMART_COMPACTION_SUMMARY=off). pi writes its default summaries.");
+		expect(summaryStatusLine(setup().state)).toBe("Summary instructions: on (compaction and branch summaries).");
 	});
 });
 

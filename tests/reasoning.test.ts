@@ -323,7 +323,7 @@ describe("the before_provider_request handler", () => {
 		expect(out).not.toBe(input);
 		expect(out).toEqual(trimReasoning(chain()).payload);
 		expect(out.messages[6].content[0].cache_control).toEqual(M);
-		expect(state.reasoningKeep).toBe(false);
+		expect(state.switches.reasoning).toBe("remove");
 		expect(state.reasoning).toEqual({ requests: 1, removedBlocks: 1, markers: 1, unchanged: {} });
 		expect(await pi.emit("before_provider_request", { payload: payload([user("Q", M)], M) }, ctx)).toBeUndefined();
 		expect(state.reasoning?.unchanged).toEqual({ "no assistant message": 1 });
@@ -341,10 +341,10 @@ describe("the before_provider_request handler", () => {
 	test("PI_SMART_COMPACTION_REASONING=keep registers no handler, and another value keeps the handler", () => {
 		const keep = setup({ [REASONING_ENV]: "keep" });
 		expect(keep.pi.handlers.before_provider_request).toBeUndefined();
-		expect(keep.state.reasoningKeep).toBe(true);
+		expect(keep.state.switches.reasoning).toBe("keep");
 		const other = setup({ [REASONING_ENV]: "1" });
 		expect(other.pi.handlers.before_provider_request).toHaveLength(1);
-		expect(other.state.reasoningKeep).toBe(false);
+		expect(other.state.switches.reasoning).toBe("remove");
 	});
 
 	test("a failure: the payload goes out unchanged, with one warning in each session", async () => {

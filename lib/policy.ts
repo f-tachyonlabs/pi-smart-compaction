@@ -92,7 +92,7 @@ export function loadPolicy(pkgDir: string): { policy: Policy; error?: string } {
 	const file = join(pkgDir, "config.json");
 	const fail = (reason: string) => ({
 		policy: { ...DEFAULT_POLICY },
-		error: scText("SC_POLICY_FILE", `${file}: ${reason}`, CODES.SC_POLICY_FILE.fix.replace("{file}", file)),
+		error: scText("SC_POLICY_FILE", `${file}: ${reason} The built-in policy applies.`, CODES.SC_POLICY_FILE.fix.replace("{file}", file)),
 	});
 	if (!existsSync(file)) return { policy: { ...DEFAULT_POLICY } };
 	let raw: unknown;
@@ -101,9 +101,22 @@ export function loadPolicy(pkgDir: string): { policy: Policy; error?: string } {
 	} catch (err) {
 		return fail(`the file does not parse (${(err as Error).message}).`);
 	}
+	const parsed = parsePolicy(raw, DEFAULT_POLICY);
+	return parsed.error === undefined ? { policy: parsed.policy } : fail(parsed.error);
+}
+
+/** The names of the policy keys. */
+export const POLICY_KEYS = Object.keys(DEFAULT_POLICY) as ReadonlyArray<keyof Policy>;
+
+/**
+ * Put the policy keys of raw over base, with the checks of each key. Other keys of raw have no effect.
+ * A bad key gives a copy of base and an error that names the key.
+ */
+export function parsePolicy(raw: unknown, base: Policy): { policy: Policy; error?: string } {
+	const fail = (reason: string) => ({ policy: { ...base }, error: reason });
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("the file must contain a JSON object.");
 	const given = raw as Record<string, unknown>;
-	const policy: Policy = { ...DEFAULT_POLICY };
+	const policy: Policy = { ...base };
 	for (const key of INTEGER_KEYS) {
 		const value = given[key];
 		if (value === undefined) continue;
