@@ -1143,6 +1143,52 @@ describe("cached summary", () => {
 		expect(c.notes).toEqual([[fallbackText(reason), "info"]]);
 	});
 
+	test("a recorded request with no cache marker: no cached request, a silent reason, and pi writes the summary", async () => {
+		const c = await cachedSetup();
+		const recorded = JSON.parse(JSON.stringify(toPayload(convertToLlm(c.agentMessages)), (key, value) => (key === "cache_control" ? undefined : value)));
+		await c.capture(c.agentMessages, recorded);
+		const result = await c.run();
+		expect(c.requests).toHaveLength(0);
+		expect(c.calls).toHaveLength(1);
+		expect(result).toEqual({ entries: [compactionEntry(c.branch[9].id)] });
+		expect(c.state.cachedSummary).toEqual({ mode: "on", cache: 0, fallback: 1, lastReason: "the last agent request used no prompt cache" });
+		expect(c.notes).toEqual([]);
+		expect(c.statuses).toEqual([
+			[STATUS_KEY, WRITES],
+			[STATUS_KEY, undefined],
+		]);
+	});
+
+	test("a thinking budget that leaves no room under the model maximum: the cached path fails with a reason before a request", async () => {
+		const c = await cachedSetup();
+		const recorded = { ...toPayload(convertToLlm(c.agentMessages)), thinking: { type: "enabled", budget_tokens: 40_000 } };
+		await c.capture(c.agentMessages, recorded);
+		const result = await c.run();
+		const reason = "the thinking budget of the session leaves no room for the summary";
+		// The fake request records the call, but onPayload throws, so no payload goes out.
+		expect(c.requests).toHaveLength(1);
+		expect(c.requests[0].payload).toBeUndefined();
+		expect(c.calls).toHaveLength(1);
+		expect(result).toEqual({ entries: [compactionEntry(c.branch[9].id)] });
+		expect(c.state.cachedSummary).toEqual({ mode: "on", cache: 0, fallback: 1, lastReason: reason });
+		expect(c.notes).toEqual([[fallbackText(reason), "info"]]);
+	});
+
+	test("an error in the result line after a cached summary keeps the summary", async () => {
+		const c = await cachedSetup({
+			estimateTokens: () => {
+				throw new Error("estimate failed");
+			},
+		});
+		await c.capture();
+		const result = await c.run();
+		expect(result.entries).toHaveLength(1);
+		expect(result.entries[0].type).toBe("compaction");
+		expect(result.entries[0].details.summarySource).toBe("cache");
+		expect(c.notes).toEqual([]);
+		expect(c.state.cachedSummary).toEqual({ mode: "on", cache: 1, fallback: 0 });
+	});
+
 	test("charged failure: the entry records both requests, and the cached summary turns off for the session", async () => {
 		const charged = shareUsage(10, 1_000);
 		charged.cost = { ...zeroCost, cacheRead: 0.0002, total: 0.0002 };

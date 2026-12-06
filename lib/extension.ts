@@ -229,16 +229,19 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		try {
 			const attempts = { failed: 0 };
 			const compaction = await summarize(ctx, event.preparation, event.branchEntries ?? [], event.customInstructions, event.signal, attempts);
-			pendingLine = {
-				summary: compaction.summary,
-				data: {
-					before: event.preparation.tokensBefore,
-					after: sizeAfter(event.preparation, compaction.summary),
-					source: "pi",
-					usage: compaction.usage,
-					failedAttempts: attempts.failed,
-				},
-			};
+			// The result line is best-effort. An error in the size estimate does not discard the summary.
+			try {
+				pendingLine = {
+					summary: compaction.summary,
+					data: {
+						before: event.preparation.tokensBefore,
+						after: sizeAfter(event.preparation, compaction.summary),
+						source: "pi",
+						usage: compaction.usage,
+						failedAttempts: attempts.failed,
+					},
+				};
+			} catch {}
 			return { compaction };
 		} catch (err) {
 			if (event.signal?.aborted) return;

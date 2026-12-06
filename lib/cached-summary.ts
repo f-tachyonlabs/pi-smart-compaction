@@ -137,12 +137,39 @@ export function replyText(reply: any): { text: string } | { reason: string } {
 	return { text };
 }
 
-/** "long" if a marker of the recorded request has a ttl of 1 hour. Else "short". */
-export function cacheRetentionOf(captured: Record<string, any>): "short" | "long" {
-	let long = false;
-	JSON.stringify([captured.system, captured.tools, captured.messages], (key, value) => {
-		if (key === "cache_control" && value?.ttl === "1h") long = true;
-		return value;
-	});
-	return long ? "long" : "short";
+/** The blocks where Anthropic reads a cache marker: each block of system (as a list), each tool, and each content block of each message. */
+function markerBlocks(captured: Record<string, any>): any[] {
+	const system = Array.isArray(captured.system) ? captured.system : [];
+	const tools = Array.isArray(captured.tools) ? captured.tools : [];
+	const messages: any[] = Array.isArray(captured.messages) ? captured.messages : [];
+	const content = messages.flatMap((message) => (Array.isArray(message?.content) ? message.content : []));
+	return [...system, ...tools, ...content];
+}
+
+/**
+ * The cache retention of the recorded request: "long" if a marker has a ttl of 1 hour, "short" for other markers.
+ * Undefined when the request has no marker. Then the request did not use the prompt cache, and a summary request cannot read it.
+ * Only the positions where Anthropic reads a marker count. A key cache_control in a tool schema is not a marker.
+ */
+export function cacheRetentionOf(captured: Record<string, any>): "short" | "long" | undefined {
+	const markers = markerBlocks(captured)
+		.map((block) => (isObject(block) ? block.cache_control : undefined))
+		.filter(isObject);
+	if (markers.length === 0) return undefined;
+	return markers.some((marker) => marker.ttl === "1h") ? "long" : "short";
+}
+
+/** The smallest room for the answer under a thinking budget. pi-ai uses the same value (MIN_ANSWER_TOKENS, simple-options.js). */
+const MIN_ANSWER_TOKENS = 1024;
+
+/**
+ * The reason when the thinking budget of the request leaves less than MIN_ANSWER_TOKENS for the answer. Else undefined.
+ * The summary request keeps the thinking field of the agent request, because it is part of the cache key. pi-ai limited
+ * max_tokens to the room of the context window, so a higher max_tokens can make the request too large.
+ */
+export function answerRoomReason(next: Record<string, any>): string | undefined {
+	const thinking = next.thinking;
+	if (!isObject(thinking) || thinking.type !== "enabled" || typeof thinking.budget_tokens !== "number") return undefined;
+	if (typeof next.max_tokens !== "number" || next.max_tokens >= thinking.budget_tokens + MIN_ANSWER_TOKENS) return undefined;
+	return "the thinking budget of the session leaves no room for the summary";
 }

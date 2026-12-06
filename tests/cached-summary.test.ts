@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	INSTRUCTION_START,
 	addUsage,
+	answerRoomReason,
 	buildPayload,
 	cacheRetentionOf,
 	cacheShare,
@@ -301,6 +302,39 @@ describe("cacheRetentionOf", () => {
 		const system = captured();
 		system.system[0].cache_control = H;
 		expect(cacheRetentionOf(system)).toBe("long");
+	});
+
+	test("a request with no cache_control gives undefined", () => {
+		expect(cacheRetentionOf({ system: [{ type: "text", text: "s" }], messages: [] })).toBeUndefined();
+		expect(cacheRetentionOf({ system: "s", messages: [{ role: "user", content: "hi" }] })).toBeUndefined();
+	});
+
+	test("a tool schema with a property named cache_control is not a cache marker", () => {
+		const tools = [{ name: "t", input_schema: { type: "object", properties: { cache_control: { type: "string" } } } }];
+		const nested = [{ role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: [{ type: "text", text: "r", cache_control: H }] }] }];
+		expect(cacheRetentionOf({ system: [{ type: "text", text: "s" }], tools, messages: [] })).toBeUndefined();
+		// A marker inside the content of a tool_result block is not a position that Anthropic reads.
+		expect(cacheRetentionOf({ messages: nested })).toBeUndefined();
+	});
+
+	test("a marker on a tool or on a message block counts", () => {
+		expect(cacheRetentionOf({ tools: [{ name: "t", cache_control: M }], messages: [] })).toBe("short");
+		expect(cacheRetentionOf({ messages: [{ role: "user", content: [{ type: "text", text: "x", cache_control: H }] }] })).toBe("long");
+	});
+});
+
+describe("answerRoomReason", () => {
+	const REASON = "the thinking budget of the session leaves no room for the summary";
+	test("a thinking budget without 1,024 tokens of room gives the reason", () => {
+		const thinking = { type: "enabled", budget_tokens: 12_000 };
+		expect(answerRoomReason({ thinking, max_tokens: 10_000 })).toBe(REASON);
+		expect(answerRoomReason({ thinking, max_tokens: 13_023 })).toBe(REASON);
+		expect(answerRoomReason({ thinking, max_tokens: 13_024 })).toBeUndefined();
+	});
+
+	test("adaptive thinking or no thinking gives undefined", () => {
+		expect(answerRoomReason({ thinking: { type: "adaptive" }, max_tokens: 100 })).toBeUndefined();
+		expect(answerRoomReason({ max_tokens: 100 })).toBeUndefined();
 	});
 });
 

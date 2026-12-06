@@ -1,6 +1,7 @@
 // The context notes and the compact_context tool, with the cached summary of compact_context.
 import {
 	addUsage,
+	answerRoomReason,
 	buildPayload,
 	cacheRetentionOf,
 	cacheShare,
@@ -255,6 +256,9 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 		if (!messages || !record) return { reason: "no recorded agent request", usage: undefined, silent: true };
 		if (record.modelKey !== `${model.provider}/${model.id}`) return { reason: "the recorded request is for another model", usage: undefined, silent: true };
 		if (settingsFor(ctx).getBlockImages?.() === true) return { reason: "blockImages is on", usage: undefined, silent: true };
+		// Without a marker, the agent request wrote nothing to the cache. A summary request would pay the full input price.
+		const cacheRetention = cacheRetentionOf(record.payload);
+		if (!cacheRetention) return { reason: "the last agent request used no prompt cache", usage: undefined, silent: true };
 		// All conditions are true, so the request starts. Only now does the status bar show the cache text.
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, CACHE_STATUS);
 		let prefixReason: string | undefined;
@@ -263,16 +267,18 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 			const step = [...(event.message ? [event.message] : []), ...(Array.isArray(event.toolResults) ? event.toolResults : [])];
 			const text = fillInstruction(cached.template, { keep, keepRecent: effective.keepRecentTokens, summaryInstructions: cached.summaryText(model) });
 			const instruction = { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+			// The level sets only max_tokens of the candidate. The payload keeps the thinking settings of the agent request,
+			// because they are part of the cache key.
 			const level = pickThinking(cached.getSupportedThinkingLevels(model), capThinking(cached.sessionLevel()) ?? "off");
 			const onPayload = (candidate: any) => {
 				const next = buildPayload(record.payload, candidate, cached.trim);
-				prefixReason = prefixCheck(record.payload, next);
+				prefixReason = prefixCheck(record.payload, next) ?? answerRoomReason(next);
 				if (prefixReason) throw new Error(prefixReason);
 				return next;
 			};
 			const requestOptions = {
 				...(model.reasoning && level !== "off" ? { reasoning: level } : {}),
-				cacheRetention: cacheRetentionOf(record.payload),
+				cacheRetention,
 				// The cache warmer of pi uses the same two options. pi-ai then sends no thread field, and the thread state of the agent does not change.
 				sessionId: ctx.sessionManager.getSessionId(),
 				disableContinuation: true,
@@ -370,15 +376,18 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 			} finally {
 				if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 			}
+			// The result line is best-effort. An error in it does not discard the summary.
 			if (ctx.hasUI) {
-				const line = resultLine({
-					before: preparation.tokensBefore,
-					after: options.sizeAfter?.(preparation, entry.summary),
-					source: entry.details?.summarySource === "cache" ? "cache" : "pi",
-					usage: entry.usage,
-					failedAttempts: attempts.failed,
-				});
-				ctx.ui.notify(line, "info");
+				try {
+					const line = resultLine({
+						before: preparation.tokensBefore,
+						after: options.sizeAfter?.(preparation, entry.summary),
+						source: entry.details?.summarySource === "cache" ? "cache" : "pi",
+						usage: entry.usage,
+						failedAttempts: attempts.failed,
+					});
+					ctx.ui.notify(line, "info");
+				} catch {}
 			}
 			// After the compaction, the next measurement sets a new base and the base of the growth rule.
 			last = undefined;

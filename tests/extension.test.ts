@@ -765,6 +765,21 @@ describe("the result line of the threshold path", () => {
 		expect(notes).toEqual([]);
 	});
 
+	test("an error in the size estimate after the package summary keeps the summary", async () => {
+		const { pi } = setup({
+			compact: summaryOf("S"),
+			estimateTokens: () => {
+				throw new Error("estimate failed");
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		const result = await before(pi, ctx);
+		expect(result?.compaction?.summary).toBe("S");
+		expect(notes).toEqual([]);
+		await compacted(pi, ctx, "S");
+		expect(notes.some(([text]: [string]) => text.includes("SC_SUMMARY_FAILED"))).toBe(false);
+	});
+
 	test("no UI: no line; no estimateTokens: no size after", async () => {
 		const quiet = setup({ compact: summaryOf("S"), estimateTokens: () => 50_000 });
 		const headless = fakeCtx({ hasUI: false });
