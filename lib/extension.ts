@@ -1,0 +1,201 @@
+// The extension logic of pi-smart-compaction. The entry file (extensions/smart-compaction.ts) gives the pi functions
+// as dependencies, so that bun can test this file without pi.
+import { USAGE, runCommand } from "./command.ts";
+import {
+	type EffectiveCompaction,
+	isValidWindow,
+	loadPolicy,
+	policyWarnings,
+	summaryWordLimit,
+} from "./policy.ts";
+import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
+import {
+	CACHED_SUMMARY_ENV,
+	type Deps,
+	type ExtensionState,
+	PACKAGE_ID,
+	REASONING_ENV,
+	SUMMARY_ENV,
+	TRIGGER_ENV,
+	isVirtualModel,
+} from "./shared.ts";
+import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
+import { loadTexts, loadTriggerTexts } from "./texts.ts";
+import { registerTrigger } from "./trigger.ts";
+
+export { isVirtualModel };
+export type { Deps, ExtensionState, SettingsManagerLike } from "./shared.ts";
+export { RETRY_NOTE, capThinking, carryFileLists, mergeInstructions, pickThinking } from "./summary.ts";
+
+/** Register the handlers and the /smart-compaction command (lib/command.ts). */
+export function register(pi: any, deps: Deps): ExtensionState {
+	const summaryOff = (deps.env ?? process.env)[SUMMARY_ENV] === "off";
+	const reasoningKeep = (deps.env ?? process.env)[REASONING_ENV] === "keep";
+	const triggerOff = (deps.env ?? process.env)[TRIGGER_ENV] === "off";
+	const cachedOff = (deps.env ?? process.env)[CACHED_SUMMARY_ENV] === "off";
+	const texts = loadTexts(deps.pkgDir);
+	const loaded = loadPolicy(deps.pkgDir);
+	const loadErrors = [...texts.errors, ...(loaded.error ? [loaded.error] : [])];
+	const state: ExtensionState = { summaryOff, reasoningKeep, reasoning: newReasoningCounts(), triggerOff };
+	const warnedModels = new Set<string>();
+	let errorsShown = false;
+	/** The keys of the warnings that warnOnce showed in this session. */
+	const warnedKeys = new Set<string>();
+
+	/** Show a warning one time in each session. The key names the warning. Without UI, show nothing. */
+	const warnOnce = (ctx: any, key: string, text: string) => {
+		if (!ctx?.hasUI || warnedKeys.has(key)) return;
+		warnedKeys.add(key);
+		ctx.ui.notify(text, "warning");
+	};
+
+	// This handler comes first, so that a new session starts with new warnings and new counts.
+	pi.on("session_start", () => {
+		warnedKeys.clear();
+		state.reasoning = newReasoningCounts();
+	});
+
+	// Remove the old reasoning from each Anthropic request. PI_SMART_COMPACTION_REASONING=keep turns it off.
+	if (!reasoningKeep) {
+		pi.on("before_provider_request", (event: any, ctx: any) => {
+			if (ctx?.model?.api !== "anthropic-messages") return;
+			try {
+				const result = trimReasoning(event?.payload);
+				countResult(state.reasoning, result);
+				return result.payload;
+			} catch (err) {
+				state.reasoning.unchanged.error = (state.reasoning.unchanged.error ?? 0) + 1;
+				warnOnce(ctx, "reasoning", `${PACKAGE_ID}: the reasoning removal failed: ${errorText(err)}. pi sent the request unchanged.`);
+				return undefined;
+			}
+		});
+	}
+
+	const settingsFor = (ctx: any) =>
+		deps.SettingsManager.create(ctx.cwd, deps.getAgentDir(), { projectTrusted: ctx.isProjectTrusted?.() === true });
+
+	/** The summary instructions, with the word limit for the window of the model. */
+	const summaryText = (model: any) =>
+		texts.summary.replaceAll("{{maxWords}}", summaryWordLimit(model?.contextWindow, loaded.policy).toLocaleString("en-US"));
+
+	/**
+	 * Write a summary through writeSummary. The policy text is the summary text, or undefined when PI_SMART_COMPACTION_SUMMARY=off.
+	 * The summary hook and the compact_context tool use this closure. An error goes to the caller.
+	 */
+	const summarize = async (ctx: any, preparation: any, branchEntries: any[], focus: string | undefined, signal: AbortSignal | undefined) =>
+		writeSummary(
+			{
+				preparation,
+				branchEntries,
+				focus,
+				policyText: summaryOff ? undefined : summaryText(ctx.model),
+				model: ctx.model,
+				signal,
+				sessionLevel: pi.getThinkingLevel(),
+				streamFn: (m, c, o) => ctx.modelRegistry.streamSimple(m, c, o),
+				retrySettings: settingsFor(ctx).getRetrySettings(),
+			},
+			deps,
+			(level) => {
+				if (ctx.hasUI) ctx.ui.notify(`${PACKAGE_ID}: the summary hit the token cap. A second attempt at thinking level ${level} succeeded.`, "info");
+			},
+			// The retry callbacks of pi compact(). pi shows a retry of its own summary; this note does the same for the package summary.
+			{
+				onRetryScheduled: (attempt: number, maxAttempts: number, delayMs: number, errorMessage: string) => {
+					if (ctx.hasUI) ctx.ui.notify(`${PACKAGE_ID}: summary attempt ${attempt} of ${maxAttempts} failed (${errorText(errorMessage)}). pi tries again in ${Math.round(delayMs / 1000)} s.`, "warning");
+				},
+			},
+		);
+
+	// The context notes and the compact_context tool. PI_SMART_COMPACTION_TRIGGER=off turns them off.
+	if (triggerOff) {
+		state.tool = "off";
+		state.cachedSummary = { mode: "off", offReason: `${TRIGGER_ENV}=off`, cache: 0, fallback: 0 };
+	} else {
+		const trigger = loadTriggerTexts(deps.pkgDir);
+		if (trigger.error) loadErrors.push(trigger.error);
+		registerTrigger(pi, {
+			policy: loaded.policy,
+			texts: trigger.texts,
+			state,
+			settingsFor,
+			warnOnce,
+			summarize,
+			loadPrepareCompaction: deps.loadPrepareCompaction,
+			// The cached summary of compact_context. The first reason that applies turns it off.
+			cached: {
+				offReason: cachedOff
+					? `${CACHED_SUMMARY_ENV}=off`
+					: summaryOff
+						? `${SUMMARY_ENV}=off`
+						: deps.convertToLlm === undefined
+							? "the entry file gave no convertToLlm"
+							: undefined,
+				template: texts.cachedSummary,
+				summaryText,
+				convertToLlm: deps.convertToLlm,
+				trim: !reasoningKeep,
+				getSupportedThinkingLevels: deps.getSupportedThinkingLevels,
+				sessionLevel: () => pi.getThinkingLevel(),
+			},
+		});
+	}
+
+	pi.on("session_before_compact", async (event: any, ctx: any) => {
+		// pi makes its own summary from the same preparation when this hook returns nothing. pi does not carry the
+		// file lists of an earlier extension compaction, so add them in each case.
+		if (event.preparation?.fileOps) carryFileLists(event.preparation, event.branchEntries ?? []);
+		if (summaryOff) return;
+		const model = ctx.model;
+		if (!model || isVirtualModel(model)) return;
+		// All steps stay in the try block. Any error gives one warning, and then pi tries its default summary.
+		try {
+			return { compaction: await summarize(ctx, event.preparation, event.branchEntries ?? [], event.customInstructions, event.signal) };
+		} catch (err) {
+			if (event.signal?.aborted) return;
+			if (ctx.hasUI) ctx.ui.notify(`${PACKAGE_ID}: the summary failed: ${errorText(err)}. pi now tries its default summary.`, "warning");
+		}
+	});
+
+	pi.on("session_before_tree", (event: any, ctx: any) => {
+		if (summaryOff) return;
+		const preparation = event.preparation;
+		if (!preparation?.userWantsSummary) return;
+		return {
+			customInstructions: mergeInstructions(preparation.customInstructions, summaryText(ctx?.model)),
+			replaceInstructions: preparation.replaceInstructions,
+		};
+	});
+
+	const checkModel = (model: any, ctx: any) => {
+		if (!ctx.hasUI) return;
+		if (!errorsShown) {
+			errorsShown = true;
+			for (const error of loadErrors) ctx.ui.notify(error, "warning");
+		}
+		if (!model || isVirtualModel(model) || !isValidWindow(model.contextWindow)) return;
+		const key = `${model.provider}/${model.id}`;
+		if (warnedModels.has(key)) return;
+		warnedModels.add(key);
+		let effective: EffectiveCompaction;
+		try {
+			effective = settingsFor(ctx).getCompactionSettings(model);
+		} catch (err) {
+			ctx.ui.notify(`${PACKAGE_ID}: the compaction settings do not load: ${(err as Error).message}`, "warning");
+			return;
+		}
+		const promptTokens = Math.round((ctx.getSystemPrompt?.() ?? "").length / 4);
+		for (const warning of policyWarnings(key, model.contextWindow, effective, promptTokens, loaded.policy)) {
+			ctx.ui.notify(warning, "warning");
+		}
+	};
+	pi.on("session_start", (_event: any, ctx: any) => checkModel(ctx.model, ctx));
+	pi.on("model_select", (event: any, ctx: any) => checkModel(event?.model ?? ctx.model, ctx));
+
+	pi.registerCommand?.(PACKAGE_ID, {
+		description: `Show the smart-compaction state, or opt in to its compaction threshold. ${USAGE.replace("Usage: ", "")}`,
+		handler: (args: string, ctx: any) => runCommand(args ?? "", ctx, deps, state),
+	});
+
+	return state;
+}

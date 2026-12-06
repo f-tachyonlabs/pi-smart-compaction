@@ -1,0 +1,93 @@
+// Names that lib/extension.ts and lib/command.ts both use.
+import type { PrepareCompaction } from "./pi-internal.ts";
+import type { EffectiveCompaction } from "./policy.ts";
+import type { ReasoningCounts } from "./reasoning.ts";
+
+/** The name of the package. The command, the status key, and the message prefix use it. */
+export const PACKAGE_ID = "smart-compaction";
+/** If this environment variable is "off", the extension adds no summary instructions, and pi writes its own summaries. Subagents inherit it. */
+export const SUMMARY_ENV = "PI_SMART_COMPACTION_SUMMARY";
+/** If this environment variable is "keep", the extension sends all reasoning blocks. Subagents inherit it. */
+export const REASONING_ENV = "PI_SMART_COMPACTION_REASONING";
+/** If this environment variable is "off", the extension sends no context notes and registers no compact_context tool. Subagents inherit it. */
+export const TRIGGER_ENV = "PI_SMART_COMPACTION_TRIGGER";
+/** If this environment variable is "off", compact_context uses only the pi summary. Subagents inherit it. */
+export const CACHED_SUMMARY_ENV = "PI_SMART_COMPACTION_CACHED_SUMMARY";
+
+export interface SettingsManagerLike {
+	getCompactionSettings(model: unknown): EffectiveCompaction;
+	getRetrySettings(): unknown;
+	/** True when pi replaces the images of the requests with a text. The cached summary does not run then. */
+	getBlockImages?(): boolean;
+}
+
+export interface Deps {
+	/** pi compact() from @earendil-works/pi-coding-agent. */
+	compact: (...args: any[]) => Promise<any>;
+	/** Loads prepareCompaction from the installed pi (lib/pi-internal.ts). Without it, compact_context is not available. */
+	loadPrepareCompaction?: () => Promise<PrepareCompaction>;
+	/** pi convertToLlm() from @earendil-works/pi-coding-agent. Without it, the cached summary does not run. */
+	convertToLlm?: (messages: any[]) => any[];
+	/** pi getSupportedThinkingLevels() from @earendil-works/pi-ai. It gives the thinking levels of a model, low to high. */
+	getSupportedThinkingLevels: (model: any) => string[];
+	/** pi SettingsManager from @earendil-works/pi-coding-agent. */
+	SettingsManager: { create(cwd: string, agentDir: string, options?: { projectTrusted?: boolean }): SettingsManagerLike };
+	/** pi estimateTokens() from @earendil-works/pi-coding-agent. Without it, the result line gives no token count after the compaction. */
+	estimateTokens?: (message: any) => number;
+	getAgentDir: () => string;
+	pkgDir: string;
+	/** The real path of the entry file. The conflict guard compares it with the owner of compact_context. */
+	entryPath: string;
+	/** The environment. The default is process.env. */
+	env?: Record<string, string | undefined>;
+	now?: () => Date;
+	/** Output for print mode. The default is process.stdout.write. */
+	print?: (text: string) => void;
+}
+
+/** The state that the /smart-compaction command reads. */
+export interface ExtensionState {
+	/** True when PI_SMART_COMPACTION_SUMMARY=off. */
+	summaryOff: boolean;
+	/** True when PI_SMART_COMPACTION_REASONING=keep. */
+	reasoningKeep?: boolean;
+	/** The counts of the reasoning removal in this session. */
+	reasoning?: ReasoningCounts;
+	/** True when PI_SMART_COMPACTION_TRIGGER=off. */
+	triggerOff?: boolean;
+	/**
+	 * The state of the compact_context tool:
+	 * - "loading": the load of prepareCompaction did not end yet.
+	 * - "on": the load succeeded.
+	 * - "not available": the load failed, or the entry file gave no loader. toolReason gives the reason.
+	 * - "off": PI_SMART_COMPACTION_TRIGGER=off. The extension registered no tool and started no load.
+	 */
+	tool?: "on" | "off" | "loading" | "not available";
+	/** The reason when tool is "not available": "the compaction module of pi did not load: {error}", or "the entry file gave no loader". */
+	toolReason?: string;
+	/**
+	 * The load of prepareCompaction for the compact_context tool. It resolves after tool changes to "on" or to "not available".
+	 * It never rejects. The value is undefined when the entry file gave no loader or when the trigger is off.
+	 */
+	toolLoad?: Promise<void>;
+	/** The state of the cached summary of compact_context. */
+	cachedSummary?: CachedSummaryState;
+}
+
+/** The state and the counts of the cached summary in this session. */
+export interface CachedSummaryState {
+	/** "off" when a switch, a missing dependency, or the guard turned the cached summary off. offReason gives the reason. */
+	mode: "on" | "off";
+	offReason?: string;
+	/** The summaries from the cache in this session. */
+	cache: number;
+	/** The compactions that used the pi summary instead, in this session. */
+	fallback: number;
+	/** The reason of the last fallback. */
+	lastReason?: string;
+}
+
+/** A virtual model routes to a physical model first. pi marks it with api "pi-virtual". */
+export function isVirtualModel(model: { api?: string } | undefined): boolean {
+	return model?.api === "pi-virtual";
+}

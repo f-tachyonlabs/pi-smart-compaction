@@ -1,0 +1,26 @@
+{
+  "name": "pi-smart-compaction",
+  "version": "0.1.0",
+  "description": "Better compaction for the pi coding agent: summaries that fit, context notes, a compact_context tool, a cached summary, and old reasoning removed from Anthropic requests.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "pi", "compaction"],
+  "repository": "github:f-tachyonlabs/pi-smart-compaction",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "pi": {
+    "extensions": ["./extensions/smart-compaction.ts"]
+  },
+  "scripts": {
+    "test": "bun test ./tests"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/bun": "latest"
+  }
+}

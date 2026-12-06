@@ -1,0 +1,22 @@
+{
+  "toolLabel": "Compact context",
+  "toolDescription": "Replace the older part of this conversation with a summary. The recent messages stay. Call this tool only at a natural break: at the end of a task or of a step. In keep, write what the summary must keep. The compaction runs after this step. Then continue the task. Context notes tell you the size of the context.",
+  "keepDescription": "What the summary must keep: the current task, decisions, open promises, open issues, file paths, and the next steps. Write a short list of 300 words or fewer.",
+  "toolResult": "The compaction runs after this step. Then continue the task with the summary and the recent messages.",
+  "errorTooSmall": "compact_context did not run: the context has {tokens} tokens. A compaction is useful only above {minimum} tokens.",
+  "errorRecentCompaction": "compact_context did not run: pi compacted the context a short time ago.",
+  "errorAlreadyPlanned": "compact_context did not run: this step already has a planned compaction.",
+  "errorNotAvailable": "compact_context did not run: {reason}. pi compacts automatically at {threshold} tokens.",
+  "errorNoThreshold": "compact_context did not run: {reason}.",
+  "reasonModel": "pi cannot measure the context for this model",
+  "reasonOff": "automatic compaction is off in the settings",
+  "reasonSettings": "the compaction settings did not load",
+  "reasonLoad": "the compaction function of pi did not load",
+  "nothingToCompact": "compact_context did not run: there is nothing to compact.",
+  "failure": "compact_context failed: {error}. The context did not change. pi compacts automatically at {threshold} tokens.",
+  "notes": [
+    "Context note: the context has {tokens} tokens, {percent}% of the window. pi compacts automatically at {threshold} tokens. Do not compact only because of this note. If a task is done and you do not need its details, you can call compact_context.",
+    "Context note: the context has {tokens} tokens, {percent}% of the window. pi compacts automatically at {threshold} tokens. At the next natural break, decide whether to call compact_context. A natural break is the end of a task or of a step.",
+    "Context note: the context has {tokens} tokens, {percent}% of the window. pi compacts automatically at {threshold} tokens. Call compact_context at the next natural break. If the task ends soon, call it at the end of the task."
+  ]
+}

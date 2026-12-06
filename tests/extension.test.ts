@@ -1,0 +1,673 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	RETRY_NOTE,
+	capThinking,
+	carryFileLists,
+	pickThinking,
+	isVirtualModel,
+	mergeInstructions,
+	register,
+} from "../lib/extension.ts";
+import { summaryStatusLine } from "../lib/command.ts";
+import { SUMMARY_ENV } from "../lib/shared.ts";
+import { CACHED_SUMMARY_FALLBACK, SUMMARY_FALLBACK, TRIGGER_FALLBACK, loadTexts, loadTriggerTexts } from "../lib/texts.ts";
+import { PI_AI, PI_PKG, fakePi } from "./fakes.ts";
+
+const PKG = join(import.meta.dir, "..");
+const PI_DIST = `${PI_PKG}/dist`;
+// The real pi-ai function. The tests check the thinking levels against real pi semantics.
+const { getSupportedThinkingLevels } = await import(`${PI_AI}/dist/models.js`);
+const SUMMARY = readFileSync(join(PKG, "policy/summary-ste.md"), "utf8").trim();
+const CACHED = readFileSync(join(PKG, "policy/cached-summary.md"), "utf8").trim();
+/** The summary text with the word limit filled in. */
+const filled = (words: string) => SUMMARY.replaceAll("{{maxWords}}", words);
+/** The pi error text when a summary hits the output token cap (compaction.js, getSummarizationFailure). */
+const CAP = "Summarization failed: generation hit the token cap and the summary is incomplete";
+
+// Each temp dir is under TMP. The run removes TMP at the end.
+const TMP = mkdtempSync(join(tmpdir(), "sc-ext-"));
+afterAll(() => rmSync(TMP, { recursive: true, force: true }));
+let count = 0;
+const tmpDir = () => {
+	const d = join(TMP, String(++count));
+	mkdirSync(d);
+	return d;
+};
+/** A temp pkgDir with the given content in policy/trigger-texts.json. */
+const triggerFile = (content: string) => {
+	const d = tmpDir();
+	mkdirSync(join(d, "policy"));
+	const file = join(d, "policy/trigger-texts.json");
+	writeFileSync(file, content);
+	return { d, file };
+};
+
+const HAIKU = { provider: "anthropic", id: "claude-haiku-5-5", api: "anthropic-messages", contextWindow: 1_000_000, reasoning: true };
+// claude-opus-5-5 cannot turn thinking off: "off" and "minimal" map to null. Without a level, pi sends effort "high".
+const OPUS = {
+	...HAIKU,
+	id: "claude-opus-5-5",
+	thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+};
+const RETRY = { enabled: false, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 1 };
+
+function fakeCtx(over: Record<string, unknown> = {}) {
+	const notes: Array<[string, string]> = [];
+	const streamCalls: any[] = [];
+	const ctx: any = {
+		hasUI: true,
+		ui: { notify: (message: string, type: string) => notes.push([message, type]) },
+		model: HAIKU,
+		modelRegistry: {
+			streamSimple: (model: any, context: any, options: any) => {
+				streamCalls.push({ model, context, options });
+				return { result: async () => assistant("## Goal\nX") };
+			},
+		},
+		cwd: "/tmp",
+		isProjectTrusted: () => false,
+		getSystemPrompt: () => "x".repeat(88_000),
+		...over,
+	};
+	return { ctx, notes, streamCalls };
+}
+
+function assistant(text: string) {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-haiku-5-5",
+		stopReason: "stop",
+		usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		timestamp: 2,
+	};
+}
+
+function preparation() {
+	return {
+		firstKeptEntryId: "e5",
+		messagesToSummarize: [
+			{ role: "user", content: [{ type: "text", text: "Please read a.ts." }], timestamp: 1 },
+			assistant("I read a.ts."),
+		],
+		turnPrefixMessages: [],
+		isSplitTurn: false,
+		tokensBefore: 210_000,
+		previousSummary: undefined,
+		fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
+		settings: { enabled: true, reserveTokens: 400_001, keepRecentTokens: 40_000 },
+	};
+}
+
+const fakeSettings = (eff = { enabled: true, reserveTokens: 400_001, keepRecentTokens: 40_000 }) => ({
+	create: (_cwd: string, _agentDir: string, _options?: unknown) => ({
+		getCompactionSettings: () => eff,
+		getRetrySettings: () => RETRY,
+	}),
+});
+
+function setup(options: { compact?: (...args: any[]) => any; levels?: (model: any) => string[]; eff?: any; pkgDir?: string; env?: Record<string, string | undefined> } = {}) {
+	const pi = fakePi();
+	const calls: any[][] = [];
+	const compact =
+		options.compact ??
+		(async (...args: any[]) => {
+			calls.push(args);
+			return { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000 };
+		});
+	const state = register(pi, {
+		compact,
+		getSupportedThinkingLevels: options.levels ?? getSupportedThinkingLevels,
+		SettingsManager: fakeSettings(options.eff),
+		getAgentDir: () => "/x/agent",
+		pkgDir: options.pkgDir ?? PKG,
+		entryPath: join(PKG, "extensions/smart-compaction.ts"),
+		env: options.env ?? {},
+	});
+	return { pi, calls, state };
+}
+
+describe("texts", () => {
+	test("the built-in copies are equal to the policy files", () => {
+		expect(SUMMARY_FALLBACK).toBe(SUMMARY);
+		expect(CACHED_SUMMARY_FALLBACK).toBe(CACHED);
+	});
+
+	test("the instruction text of the cached summary", () => {
+		expect(CACHED).toBe(
+			'Stop the task for one reply. The compact_context tool asked for a compaction of this conversation. Write the summary for that compaction now.\n\nThe summary replaces the conversation up to an earlier point. The newest messages, about {{keepRecent}} tokens, stay unchanged after the summary. Give their details only when the summary needs them.\n\nDo not call tools in this reply. Do not continue the task in this reply. Write only the summary. After the compaction, you continue the task.\n\nUse these headings in this order: "## Goal", "## Constraints & Preferences", "## Progress" with "### Done", "### In Progress", and "### Blocked", "## Key Decisions", "## Next Steps", and "## Critical Context". These are the headings of the pi summary.\n\nWhat the summary must keep (the keep text of compact_context):\n{{keep}}\n\n{{summaryInstructions}}',
+		);
+	});
+
+	test("a missing instruction file of the cached summary gives the built-in copy and one error that names the file", () => {
+		const d = tmpDir();
+		mkdirSync(join(d, "policy"));
+		writeFileSync(join(d, "policy/summary-ste.md"), "Custom summary.\n");
+		const t = loadTexts(d);
+		expect(t.cachedSummary).toBe(CACHED_SUMMARY_FALLBACK);
+		expect(t.errors).toHaveLength(1);
+		expect(t.errors[0]).toContain("cached-summary.md");
+	});
+
+	test("a missing summary file gives the built-in copy and one error that names the file", () => {
+		const d = tmpDir();
+		mkdirSync(join(d, "policy"));
+		const t = loadTexts(d);
+		expect(t.summary).toBe(SUMMARY_FALLBACK);
+		expect(t.errors).toHaveLength(2);
+		expect(t.errors[0]).toContain("summary-ste.md");
+		expect(t.errors[1]).toContain("cached-summary.md");
+	});
+
+	test("the keep text asks for a short list, and the keep text and the summary text name the open promises", () => {
+		expect(TRIGGER_FALLBACK.keepDescription).toBe(
+			"What the summary must keep: the current task, decisions, open promises, open issues, file paths, and the next steps. Write a short list of 300 words or fewer.",
+		);
+		expect(SUMMARY).toContain(
+			"- The state of each task: done, in progress, blocked, and the next steps.\n- Open promises: the actions that the assistant told the user it will do, and did not do yet.\n- Open issues, risks, and questions that have no answer yet.",
+		);
+		expect(SUMMARY).toContain("- Do not shorten the current task, the open promises, the open issues, or the user's instructions.");
+	});
+
+	test("the summary text has one {{maxWords}} placeholder and no rule against shortening", () => {
+		expect(SUMMARY.split("{{maxWords}}")).toHaveLength(2);
+		expect(SUMMARY).not.toContain("do not remove information");
+	});
+
+	test("the built-in trigger texts are equal to policy/trigger-texts.json and cannot change", () => {
+		expect(JSON.parse(readFileSync(join(PKG, "policy/trigger-texts.json"), "utf8"))).toEqual(TRIGGER_FALLBACK);
+		expect(Object.isFrozen(TRIGGER_FALLBACK)).toBe(true);
+		expect(Object.isFrozen(TRIGGER_FALLBACK.notes)).toBe(true);
+	});
+
+	test("loadTriggerTexts gives the texts of the policy file and no error", () => {
+		const t = loadTriggerTexts(PKG);
+		expect(t.texts).toEqual(TRIGGER_FALLBACK);
+		expect(t.error).toBeUndefined();
+	});
+
+	test("a valid trigger file in another package dir gives its texts", () => {
+		const custom = { ...TRIGGER_FALLBACK, toolLabel: "Custom label" };
+		const t = loadTriggerTexts(triggerFile(JSON.stringify(custom)).d);
+		expect(t.texts).toEqual(custom);
+		expect(t.error).toBeUndefined();
+	});
+
+	test("each trigger text has exactly the {name} placeholders of its key", () => {
+		// The placeholders of each key, in the order of the keys in the file.
+		const expected: Record<string, string[]> = {
+			toolLabel: [],
+			toolDescription: [],
+			keepDescription: [],
+			toolResult: [],
+			errorTooSmall: ["minimum", "tokens"],
+			errorRecentCompaction: [],
+			errorAlreadyPlanned: [],
+			errorNotAvailable: ["reason", "threshold"],
+			errorNoThreshold: ["reason"],
+			reasonModel: [],
+			reasonOff: [],
+			reasonSettings: [],
+			reasonLoad: [],
+			nothingToCompact: [],
+			failure: ["error", "threshold"],
+			notes: ["percent", "threshold", "tokens"],
+		};
+		// The sorted set of {name} placeholders in a text.
+		const names = (text: string) => [...new Set(Array.from(text.matchAll(/\{(\w+)\}/g), (m) => m[1]))].sort();
+		expect(Object.keys(TRIGGER_FALLBACK)).toEqual(Object.keys(expected));
+		expect(TRIGGER_FALLBACK.notes).toHaveLength(3);
+		for (const [key, value] of Object.entries(TRIGGER_FALLBACK)) {
+			for (const text of typeof value === "string" ? [value] : value) expect([key, names(text)]).toEqual([key, expected[key]]);
+		}
+	});
+
+	test("a missing trigger file gives the built-in texts and an error that names the file", () => {
+		const d = tmpDir();
+		const t = loadTriggerTexts(d);
+		expect(t.texts).toBe(TRIGGER_FALLBACK);
+		expect(t.error).toBe(`${join(d, "policy/trigger-texts.json")}: the file is missing. The built-in texts apply.`);
+	});
+
+	test("a trigger file that does not parse gives the built-in texts and an error", () => {
+		const { d, file } = triggerFile("{ bad json");
+		const t = loadTriggerTexts(d);
+		expect(t.texts).toBe(TRIGGER_FALLBACK);
+		expect(t.error).toStartWith(`${file}: the file does not parse (`);
+		expect(t.error).toEndWith("). The built-in texts apply.");
+	});
+
+	test("a missing key, a wrong type, or an empty value gives the built-in texts and an error that names the key", () => {
+		const cases: Array<[string, unknown]> = [
+			["failure", undefined],
+			["notes", "x"],
+			["toolLabel", ""],
+			["toolDescription", "  "],
+			["errorTooSmall", 5],
+			["notes", []],
+			["notes", ["Note.", ""]],
+			["notes", ["Note.", 5]],
+		];
+		for (const [key, value] of cases) {
+			const { d, file } = triggerFile(JSON.stringify({ ...TRIGGER_FALLBACK, [key]: value }));
+			const t = loadTriggerTexts(d);
+			expect([key, value, t.error]).toEqual([key, value, `${file}: "${key}" is missing or empty. The built-in texts apply.`]);
+			expect(t.texts).toBe(TRIGGER_FALLBACK);
+		}
+		// A file with the JSON value null has no keys. The loader does not throw.
+		const { d, file } = triggerFile("null");
+		const t = loadTriggerTexts(d);
+		expect(t.error).toBe(`${file}: "toolLabel" is missing or empty. The built-in texts apply.`);
+		expect(t.texts).toBe(TRIGGER_FALLBACK);
+	});
+});
+
+describe("summary", () => {
+	test("mergeInstructions", () => {
+		expect(mergeInstructions("  Focus on X  ", "P")).toBe("Focus on X\n\nP");
+		expect(mergeInstructions(undefined, "P")).toBe("P");
+		expect(mergeInstructions("   ", "P")).toBe("P");
+	});
+
+	test("fake compact: instructions, thinking level, stream function, retry, result", async () => {
+		const { pi, calls } = setup();
+		const { ctx, streamCalls } = fakeCtx();
+		const prep = preparation();
+		const result = await pi.emit("session_before_compact", { preparation: prep, branchEntries: [], customInstructions: "Focus on X", signal: new AbortController().signal }, ctx);
+		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+		const args = calls[0];
+		expect(args[0]).toBe(prep);
+		expect(args[1]).toBe(HAIKU);
+		expect(args[4]).toBe(`Focus on X\n\n${filled("7,600")}`);
+		// The session level of the fake is "high". Summaries use "medium" or lower.
+		expect(args[6]).toBe("medium");
+		expect(args[9]).toEqual(RETRY);
+		args[7](HAIKU, { messages: [] }, {});
+		expect(streamCalls).toHaveLength(1);
+	});
+
+	test("fake compact: no user focus gives the policy text alone", async () => {
+		const { pi, calls } = setup();
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, fakeCtx().ctx);
+		expect(calls[0][4]).toBe(filled("7,600"));
+	});
+
+	test("the word limit follows the policy threshold of the model", async () => {
+		const { pi, calls } = setup();
+		const { ctx } = fakeCtx({ model: { ...HAIKU, contextWindow: 32_768 } });
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(calls[0][4]).toBe(filled("900"));
+	});
+
+	test("capThinking: the session level, but not above medium", () => {
+		const rows: Array<[string | undefined, string | undefined]> = [
+			["max", "medium"],
+			["xhigh", "medium"],
+			["high", "medium"],
+			["medium", "medium"],
+			["low", "low"],
+			["minimal", "minimal"],
+			["off", "off"],
+			[undefined, undefined],
+			["unknown-level", "medium"],
+		];
+		for (const [level, expected] of rows) expect(capThinking(level)).toBe(expected);
+	});
+
+	test("pickThinking: the highest supported level at or below the target, else the lowest supported level", () => {
+		const rows: Array<[string[], string, string]> = [
+			[["low", "medium", "high", "xhigh", "max"], "medium", "medium"],
+			[["low", "medium", "high", "xhigh", "max"], "off", "low"],
+			[["off", "minimal", "low", "medium", "high"], "off", "off"],
+			[["off", "low", "high"], "medium", "low"],
+			[["off"], "medium", "off"],
+			[[], "medium", "off"],
+		];
+		for (const [supported, target, expected] of rows) expect(pickThinking(supported, target)).toBe(expected);
+	});
+
+	test("real pi-ai levels: claude-opus-5-5 has no off level", () => {
+		expect(getSupportedThinkingLevels(OPUS)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+	});
+
+	test("a session level below the cap stays the same", async () => {
+		const { pi, calls } = setup();
+		pi.getThinkingLevel = () => "low";
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, fakeCtx().ctx);
+		expect(calls[0][6]).toBe("low");
+	});
+
+	test("token cap: one retry at the lowest supported level and with the retry note, then the result and an info note", async () => {
+		const calls: any[][] = [];
+		const { pi } = setup({
+			compact: async (...args: any[]) => {
+				calls.push(args);
+				if (calls.length === 1) throw new Error(CAP);
+				return { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000 };
+			},
+		});
+		const { ctx, notes } = fakeCtx({ model: OPUS });
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], customInstructions: "Focus on X", signal: new AbortController().signal }, ctx);
+		expect(result).toEqual({ compaction: { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+		expect(calls).toHaveLength(2);
+		expect(calls[0][6]).toBe("medium");
+		expect(calls[1][4]).toBe(`Focus on X\n\n${filled("7,600")}\n\n${RETRY_NOTE}`);
+		// "off" gives effort "high" on this model. "low" is the lowest level that it supports.
+		expect(calls[1][6]).toBe("low");
+		expect(notes).toEqual([["smart-compaction: the summary hit the token cap. A second attempt at thinking level low succeeded.", "info"]]);
+	});
+
+	test("token cap on a model that can turn thinking off: the retry uses off", async () => {
+		const calls: any[][] = [];
+		const { pi } = setup({
+			compact: async (...args: any[]) => {
+				calls.push(args);
+				if (calls.length === 1) throw new Error(CAP);
+				return { summary: "S2", firstKeptEntryId: "e5", tokensBefore: 210_000 };
+			},
+		});
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, fakeCtx().ctx);
+		expect(calls[1][6]).toBe("off");
+	});
+
+	test("real compact: a length stop gives a retry at the lowest supported level", async () => {
+		const { compact } = await import(`${PI_DIST}/core/compaction/compaction.js`);
+		const { pi } = setup({ compact });
+		const requests: any[] = [];
+		const { ctx, notes } = fakeCtx({
+			model: OPUS,
+			modelRegistry: {
+				streamSimple: (_model: any, _context: any, options: any) => {
+					requests.push(options);
+					const message = assistant(requests.length === 1 ? "## Goal\nPartial" : "## Goal\nX");
+					if (requests.length === 1) message.stopReason = "length";
+					return { result: async () => message };
+				},
+			},
+		});
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(requests.map((o) => o.reasoning)).toEqual(["medium", "low"]);
+		expect(result.compaction.summary.startsWith("## Goal\nX")).toBe(true);
+		expect(notes).toEqual([["smart-compaction: the summary hit the token cap. A second attempt at thinking level low succeeded.", "info"]]);
+	});
+
+	test("token cap two times: one warning, no result, and pi tries its default summary", async () => {
+		let count = 0;
+		const { pi } = setup({
+			compact: async () => {
+				count++;
+				throw new Error(CAP);
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(result).toBeUndefined();
+		expect(count).toBe(2);
+		expect(notes).toEqual([[`smart-compaction: the summary failed: ${CAP}. pi now tries its default summary.`, "warning"]]);
+	});
+
+	test("token cap with an aborted signal: no retry and no warning", async () => {
+		const abort = new AbortController();
+		let count = 0;
+		const { pi } = setup({
+			compact: async () => {
+				count++;
+				abort.abort();
+				throw new Error(CAP);
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		expect(await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: abort.signal }, ctx)).toBeUndefined();
+		expect(count).toBe(1);
+		expect(notes).toEqual([]);
+	});
+
+	test("real compact: the policy text reaches the summarizer prompt, and carried file lists reach the result", async () => {
+		const { compact } = await import(`${PI_DIST}/core/compaction/compaction.js`);
+		const { pi } = setup({ compact });
+		const { ctx, streamCalls } = fakeCtx();
+		const branchEntries = [
+			{ type: "message", id: "e1" },
+			{ type: "compaction", id: "c1", fromHook: true, details: { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] } },
+		];
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries, signal: new AbortController().signal }, ctx);
+		// pi normalizes the request: messages[0] is the system prompt, then the user message holds the prompt.
+		const user = streamCalls[0].context.messages.find((m: any) => m.role === "user");
+		const prompt: string = typeof user.content === "string" ? user.content : user.content.map((p: any) => p.text ?? "").join("");
+		expect(prompt).toContain("Additional focus:");
+		expect(prompt).toContain(filled("7,600"));
+		expect(prompt).not.toContain("{{maxWords}}");
+		expect(result.compaction.summary.startsWith("## Goal")).toBe(true);
+		expect(result.compaction.details.readFiles).toContain("a.ts");
+		expect(result.compaction.details.modifiedFiles).toContain("b.ts");
+	});
+
+	test("carry: only from an earlier extension compaction", () => {
+		const prep = preparation();
+		const entry = { type: "compaction", fromHook: true, details: { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] } };
+		expect(carryFileLists(prep, [entry])).toBe(2);
+		expect([...prep.fileOps.read]).toEqual(["a.ts"]);
+		expect([...prep.fileOps.edited]).toEqual(["b.ts"]);
+		expect(carryFileLists(preparation(), [{ ...entry, fromHook: false }])).toBe(0);
+		expect(carryFileLists(preparation(), [])).toBe(0);
+	});
+
+	test("fallback: compact throws another error → no retry, no result, and one warning", async () => {
+		let count = 0;
+		const { pi } = setup({
+			compact: async () => {
+				count++;
+				throw new Error("boom");
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(result).toBeUndefined();
+		expect(count).toBe(1);
+		expect(notes).toEqual([["smart-compaction: the summary failed: boom. pi now tries its default summary.", "warning"]]);
+	});
+
+	test("fallback: an error before the summary call → no result and one warning", async () => {
+		let count = 0;
+		const { pi } = setup({
+			levels: () => {
+				throw new Error("no levels");
+			},
+			compact: async () => {
+				count++;
+				return {};
+			},
+		});
+		const { ctx, notes } = fakeCtx();
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(result).toBeUndefined();
+		expect(count).toBe(0);
+		expect(notes).toEqual([["smart-compaction: the summary failed: no levels. pi now tries its default summary.", "warning"]]);
+	});
+
+	test("fallback: an aborted signal → no result and no warning", async () => {
+		const { pi } = setup({ compact: async () => { throw new Error("aborted"); } });
+		const { ctx, notes } = fakeCtx();
+		const abort = new AbortController();
+		abort.abort();
+		expect(await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: abort.signal }, ctx)).toBeUndefined();
+		expect(notes).toEqual([]);
+	});
+
+	test("fallback: no model or a virtual model → no result, and compact is not called", async () => {
+		for (const model of [undefined, { ...HAIKU, api: "pi-virtual" }]) {
+			const { pi, calls } = setup();
+			const { ctx } = fakeCtx({ model });
+			expect(await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx)).toBeUndefined();
+			expect(calls).toHaveLength(0);
+		}
+		expect(isVirtualModel({ api: "pi-virtual" })).toBe(true);
+		expect(isVirtualModel({ api: "anthropic-messages" })).toBe(false);
+	});
+
+	test("fallback: no UI → no notify call", async () => {
+		const { pi } = setup({ compact: async () => { throw new Error("boom"); } });
+		const { ctx, notes } = fakeCtx({ hasUI: false });
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(notes).toEqual([]);
+	});
+
+	test("headless: the summary result is the same as with a UI", async () => {
+		const { pi } = setup();
+		const { ctx } = fakeCtx({ hasUI: false });
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		expect(result).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e5", tokensBefore: 210_000 } });
+	});
+});
+
+describe("tree", () => {
+	test("userWantsSummary: merged instructions and the same replaceInstructions", async () => {
+		const { pi } = setup();
+		const result = await pi.emit("session_before_tree", { preparation: { userWantsSummary: true, customInstructions: "U", replaceInstructions: true } }, fakeCtx().ctx);
+		expect(result).toEqual({ customInstructions: `U\n\n${filled("7,600")}`, replaceInstructions: true });
+	});
+
+	test("the word limit follows the model, and no model uses the policy limit", async () => {
+		const { pi } = setup();
+		const event = { preparation: { userWantsSummary: true, customInstructions: undefined, replaceInstructions: false } };
+		const small = await pi.emit("session_before_tree", event, fakeCtx({ model: { ...HAIKU, contextWindow: 32_768 } }).ctx);
+		expect(small.customInstructions).toBe(filled("900"));
+		const none = await pi.emit("session_before_tree", event, fakeCtx({ model: undefined }).ctx);
+		expect(none.customInstructions).toBe(filled("7,600"));
+	});
+
+	test("no summary wanted: no result", async () => {
+		const { pi } = setup();
+		expect(await pi.emit("session_before_tree", { preparation: { userWantsSummary: false } }, fakeCtx().ctx)).toBeUndefined();
+	});
+});
+
+describe("warnings", () => {
+	const late = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
+
+	test("drift: one time for each model, also across model_select events", async () => {
+		const { pi } = setup({ eff: late });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("model_select", { model: HAIKU }, ctx);
+		await pi.emit("model_select", { model: HAIKU }, ctx);
+		expect(notes).toEqual([
+			["Compaction for anthropic/claude-haiku-5-5 starts at 983,617 tokens. The smart-compaction policy is 600,000. Run /smart-compaction apply. If a trusted project sets this value, change the value there.", "warning"],
+		]);
+	});
+
+	test("model_select uses the model of the event", async () => {
+		const { pi } = setup({ eff: late });
+		const { ctx, notes } = fakeCtx({ model: undefined });
+		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
+		expect(notes[0][0]).toContain("anthropic/other");
+	});
+
+	test("no UI → no warning; no model → no crash and no warning", async () => {
+		const quiet = setup({ eff: late });
+		const headless = fakeCtx({ hasUI: false });
+		await quiet.pi.emit("session_start", { reason: "startup" }, headless.ctx);
+		expect(headless.notes).toEqual([]);
+		const none = setup({ eff: late });
+		const empty = fakeCtx({ model: undefined });
+		await none.pi.emit("session_start", { reason: "startup" }, empty.ctx);
+		expect(empty.notes).toEqual([]);
+	});
+
+	test("policy values → no warning", async () => {
+		const { pi } = setup();
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(notes).toEqual([]);
+	});
+
+	test("load errors show one time", async () => {
+		const d = tmpDir();
+		cpSync(join(PKG, "policy"), join(d, "policy"), { recursive: true });
+		writeFileSync(join(d, "config.json"), "{ nope");
+		const { pi } = setup({ pkgDir: d });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("session_start", { reason: "reload" }, ctx);
+		const errors = notes.filter(([m]) => m.includes("config.json"));
+		expect(errors).toHaveLength(1);
+	});
+});
+
+describe("opt-out (PI_SMART_COMPACTION_SUMMARY=off)", () => {
+	const off = { [SUMMARY_ENV]: "off" };
+
+	test("the variable name is PI_SMART_COMPACTION_SUMMARY", () => {
+		expect(SUMMARY_ENV).toBe("PI_SMART_COMPACTION_SUMMARY");
+	});
+
+	test("the state records the switch", () => {
+		expect(setup({ env: off }).state.summaryOff).toBe(true);
+		expect(setup({ env: { [SUMMARY_ENV]: "1" } }).state.summaryOff).toBe(false);
+	});
+
+	test("session_before_compact returns nothing, so pi makes its default summary", async () => {
+		const { pi, calls } = setup({ env: off });
+		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, fakeCtx().ctx);
+		expect(result).toBeUndefined();
+		expect(calls).toHaveLength(0);
+	});
+
+	test("session_before_tree returns nothing", async () => {
+		const { pi } = setup({ env: off });
+		const result = await pi.emit("session_before_tree", { preparation: { userWantsSummary: true, customInstructions: undefined, replaceInstructions: false } }, fakeCtx().ctx);
+		expect(result).toBeUndefined();
+	});
+
+	test("the status line says that the summary instructions are off", () => {
+		expect(summaryStatusLine({ summaryOff: true })).toBe("Summary instructions: off (PI_SMART_COMPACTION_SUMMARY=off). pi writes its default summaries.");
+		expect(summaryStatusLine({ summaryOff: false })).toBe("Summary instructions: on (compaction and branch summaries).");
+	});
+});
+
+// pi makes its default summary from the same preparation, so the file lists must carry in each case.
+describe("file lists when pi makes the default summary", () => {
+	const earlier = [{ type: "compaction", fromHook: true, details: { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] } }];
+	const cases: Array<[string, Record<string, unknown>, Record<string, string>]> = [
+		["a virtual model", { model: { ...HAIKU, api: "pi-virtual" } }, {}],
+		["no model", { model: undefined }, {}],
+		["PI_SMART_COMPACTION_SUMMARY=off", {}, { [SUMMARY_ENV]: "off" }],
+	];
+	for (const [name, over, env] of cases) {
+		test(`${name}: the lists of an earlier extension compaction are in the preparation`, async () => {
+			const { pi, calls } = setup({ env });
+			const prep = preparation();
+			const result = await pi.emit("session_before_compact", { preparation: prep, branchEntries: earlier, signal: new AbortController().signal }, fakeCtx(over).ctx);
+			expect(result).toBeUndefined();
+			expect(calls).toHaveLength(0);
+			expect([...prep.fileOps.read]).toEqual(["a.ts"]);
+			expect([...prep.fileOps.edited]).toEqual(["b.ts"]);
+		});
+	}
+});
+
+// A retry of the summary request shows a note, as the pi summary does.
+describe("retry callbacks of the package summary", () => {
+	test("compact gets callbacks; a scheduled retry gives one warning note", async () => {
+		const { pi, calls } = setup();
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		const callbacks = calls[0][10];
+		expect(typeof callbacks?.onRetryScheduled).toBe("function");
+		callbacks.onRetryScheduled(1, 3, 2_000, "overloaded");
+		expect(notes).toEqual([["smart-compaction: summary attempt 1 of 3 failed (overloaded). pi tries again in 2 s.", "warning"]]);
+	});
+
+	test("without a UI, a scheduled retry gives no note and no error", async () => {
+		const { pi, calls } = setup();
+		const { ctx, notes } = fakeCtx({ hasUI: false });
+		await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
+		calls[0][10].onRetryScheduled(2, 3, 4_000, "x");
+		expect(notes).toEqual([]);
+	});
+});
