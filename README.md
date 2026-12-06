@@ -40,7 +40,7 @@ The threshold is the only part that changes a file. Run:
 
 Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`) and reads the file again under the lock, so the two writes do not overlap. If the compaction settings changed after the dialog, the command stops and changes nothing. A change of another key stays, and the write goes on.
 
-In print mode (`pi -p`), there is no dialog. The command prints the changes and stops. Run `/smart-compaction apply --yes` to write them.
+In print mode (`pi -p`), there is no dialog. Without `--yes`, the command writes nothing: it prints the changes to stderr, stops with `SC_NEEDS_YES`, and pi exits with code 1. Run `/smart-compaction apply --yes` to write them. This rule applies also when only the state file changes.
 
 The `<agent dir>` is `~/.pi/agent`, or the folder of `PI_CODING_AGENT_DIR`. If you use more than one agent folder, run `apply` in each.
 
@@ -213,7 +213,7 @@ To share your results, open an issue with the [results template](https://github.
 
 ## Errors
 
-Each warning and each stop of the package ends with a code. The last line gives the fix. In print mode, a stop of `apply` or `reset` goes to stderr, and pi exits with code 1.
+Each warning and each stop of the package ends with a code. The last line gives the fix. In print mode, a stop of `apply` or `reset` goes to stderr, and pi exits with code 1: a stop for a missing `--yes`, a file that is not valid, or a write that failed. `SC_NO_STATE` and "Up to date" go to stdout, and the exit code is 0.
 
 | Code | Meaning | Fix |
 |---|---|---|
@@ -225,6 +225,7 @@ Each warning and each stop of the package ends with a code. The last line gives 
 | SC_NEEDS_YES | The command has no UI for the confirmation, and --yes is missing. | Run /smart-compaction <sub> --yes to write these changes. |
 | SC_NO_STATE | reset found no earlier apply. | No action needed: apply did not change this agent directory. |
 | SC_STATE_FILE | smart-compaction-state.json is not valid. apply and reset stop until you fix it. | Fix <file>, or delete it. The backups folder next to settings.json keeps each earlier settings.json. |
+| SC_STATE_DELETE | reset wrote settings.json, but the delete of smart-compaction-state.json failed. | Delete <file> by hand. settings.json already has the old values. |
 | SC_STATE_WRITE | apply wrote settings.json, but the write of smart-compaction-state.json failed. reset cannot undo this apply. | To undo this apply, copy the backup back to settings.json. Then check the permissions of the agent folder. |
 | SC_POLICY_FILE | config.json or smart-compaction.json is not valid. The message tells which values apply until you fix the file. | Fix <file>. |
 | SC_SWITCH_VALUE | A switch has an unknown value. The package ignores the value: the next source (the file, then the default) applies. | Use one of: <values>. |

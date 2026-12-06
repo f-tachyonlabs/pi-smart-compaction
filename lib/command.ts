@@ -28,6 +28,7 @@ import {
 	parseSettings,
 	reverseChange,
 	stillApplied,
+	withSettingsLock,
 	writeChangeFile,
 	writeSettingsChecked,
 } from "./settings-file.ts";
@@ -116,27 +117,39 @@ async function confirmAndWrite(
 		fileHead?: string[];
 		title: string;
 		existed: boolean;
+		/** Runs after the write of settings.json, inside the lock. It must catch its own errors. */
+		afterWrite?: () => void;
 	},
-): Promise<{ lines: string[]; written: boolean; backup?: string }> {
+): Promise<{ lines: string[]; written: boolean; backup?: string; level: "info" | "warning" }> {
 	const now = deps.now?.() ?? new Date();
 	const backupDir = join(deps.getAgentDir(), "backups");
 	const all = changeLines(plan.changes);
 	const changeFile = writeChangeFile(backupDir, "settings.json", [...(plan.fileHead ?? []), ...all], now);
 	if (ctx.hasUI) {
 		const yes = await ctx.ui.confirm(plan.title, dialogText(plan.head, plan.changes, changeFile));
-		if (!yes) return { lines: ["Nothing changed."], written: false };
+		if (!yes) return { lines: ["Nothing changed."], written: false, level: "info" };
 	} else {
 		const listing = [...(plan.printHead ?? plan.head), ...all];
 		if (!args.includes("--yes")) {
-			const fix = CODES.SC_NEEDS_YES.fix.replace("{sub}", sub);
-			return { lines: [...listing, `Change list: ${changeFile}`, scText("SC_NEEDS_YES", "nothing changed: print mode has no confirmation dialog.", fix)], written: false };
+			return { lines: [...listing, `Change list: ${changeFile}`, needsYes(sub)], written: false, level: "warning" };
 		}
 		(deps.print ?? ((t: string) => process.stdout.write(t)))(`${listing.join("\n")}\n`);
 	}
-	const { backup } = writeSettingsChecked(plan.path, plan.expected, plan.next, backupDir, now);
+	const { backup } = writeSettingsChecked(plan.path, plan.expected, plan.next, backupDir, now, deps.duringLock, plan.afterWrite);
 	const backupText = backup ?? (plan.existed ? "none" : "none (settings.json did not exist)");
-	return { lines: [`Changed: ${fmt(plan.changes.length)} values. Backup: ${backupText}. Change list: ${changeFile}.`], written: true, ...(backup && { backup }) };
+	const lines = [`Changed: ${fmt(plan.changes.length)} values. Backup: ${backupText}. Change list: ${changeFile}.`];
+	return { lines, written: true, level: "info", ...(backup && { backup }) };
 }
+
+/** The SC_NEEDS_YES stop of print mode. */
+const needsYes = (sub: "apply" | "reset") =>
+	scText("SC_NEEDS_YES", "nothing changed: print mode has no confirmation dialog.", CODES.SC_NEEDS_YES.fix.replace("{sub}", sub));
+
+/** The SC_STATE_DELETE line: reset wrote settings.json (or had nothing to write), but the state file stays. */
+const stateDeleteLine = (agentDir: string, err: unknown) => {
+	const file = join(agentDir, STATE_FILE);
+	return scText("SC_STATE_DELETE", `the delete of ${file} failed: ${(err as Error).message}.`, CODES.SC_STATE_DELETE.fix.replace("{file}", file));
+};
 
 /** The result of apply or reset: the lines, the report level, and true when the session must reload. */
 interface Outcome {
@@ -256,17 +269,43 @@ export async function runApply(args: string[], ctx: any, deps: Deps, state: Exte
 		const block = buildCompactionBlock(models, state.policy);
 		const earlier = previous.state?.changes ?? [];
 		const { compaction, changes } = mergeCompaction(settings.compaction, block, models.map((m) => `${m.provider}/${m.id}`), earlier);
-		const record = (written: Change[]) =>
+		const version = packageVersion(deps);
+		/** True when the state file is missing, or has another version or policy. */
+		const stale = (record: OptInState | undefined) => !record || record.version !== version || !jsonEqual(record.policy, state.policy);
+		/**
+		 * Write the state file. Call it only inside the lock of settings.json: it reads the state file again, so that the
+		 * records of another apply that wrote the file after the first read stay.
+		 */
+		const record = (written: Change[]) => {
+			const now = readStateChecked(agentDir);
+			if (now.error) throw now.error;
 			writeState(agentDir, {
-				version: packageVersion(deps),
+				version,
 				time: (deps.now?.() ?? new Date()).toISOString(),
 				policy: state.policy,
-				changes: mergeStateChanges(previous.state?.changes ?? [], written),
+				changes: mergeStateChanges(now.state?.changes ?? [], written),
 			});
+		};
 		if (changes.length === 0) {
-			record([]);
-			return { lines: ["Up to date: settings.json already has the policy values."] };
+			const upToDate = "Up to date: settings.json already has the policy values.";
+			if (!stale(previous.state)) return { lines: [upToDate] };
+			// Only the state file changes. Print mode needs --yes for this write too.
+			if (!ctx.hasUI && !args.includes("--yes")) {
+				return { lines: [upToDate, `The opt-in record ${join(agentDir, STATE_FILE)} needs the version and the policy of this run.`, needsYes("apply")], level: "warning" };
+			}
+			withSettingsLock(path, () => {
+				deps.duringLock?.();
+				// Read settings.json and the state file again under the lock.
+				if (!jsonEqual(readSettings(path).compaction, settings.compaction)) {
+					throw new ScError("SC_SETTINGS_CHANGED", `the compaction settings in ${path} changed after the preview.`, CODES.SC_SETTINGS_CHANGED.fix);
+				}
+				const now = readStateChecked(agentDir);
+				if (now.error) throw now.error;
+				if (stale(now.state)) record([]);
+			});
+			return { lines: [upToDate] };
 		}
+		let stateError: unknown;
 		const result = await confirmAndWrite("apply", args, ctx, deps, {
 			path,
 			expected: settings.compaction,
@@ -275,14 +314,21 @@ export async function runApply(args: string[], ctx: any, deps: Deps, state: Exte
 			head: thresholdLine(ctx, settings.compaction, compaction),
 			title: "Apply the smart-compaction threshold?",
 			existed,
+			// Inside the lock: the state file and settings.json change together.
+			afterWrite: () => {
+				try {
+					record(changes);
+				} catch (err) {
+					stateError = err;
+				}
+			},
 		});
-		if (!result.written) return { lines: result.lines };
+		if (!result.written) return { lines: result.lines, level: result.level };
 		// settings.json has the new values now. A failure of the state file must not hide that: report it, and reload.
 		const lines = [...result.lines];
 		let level: "info" | "warning" = "info";
-		try {
-			record(changes);
-		} catch (err) {
+		if (stateError !== undefined) {
+			const err = stateError;
 			const file = join(agentDir, STATE_FILE);
 			const backup = result.backup ? `Backup: ${result.backup}.` : "settings.json did not exist before this apply.";
 			const what = `the write of ${file} failed: ${(err as Error).message}. settings.json has the new values, but reset cannot undo this apply. ${backup}`;
@@ -317,14 +363,20 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 		// Print mode has no dialog and no cap: stdout lists each skipped value. The UI shows at most DIALOG_LINES.
 		const shownSkipped = ctx.hasUI ? capped(skipped) : skipped;
 		if (back.length === 0) {
+			const nothing = "Nothing to reset: settings.json has none of the values that apply wrote.";
+			// Only the state file changes. Print mode needs --yes for this delete too.
+			if (!ctx.hasUI && !args.includes("--yes")) return { lines: [...shownSkipped, nothing, needsYes("reset")], level: "warning" };
 			// The state file goes away. Thus a long list of skipped values goes to a change file first.
 			const listed = skipped.length > DIALOG_LINES ? [`Full list: ${writeChangeFile(join(agentDir, "backups"), "settings.json", skipped, deps.now?.() ?? new Date())}`] : [];
-			deleteState(agentDir);
-			return {
-				lines: [...shownSkipped, ...listed, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."],
-			};
+			try {
+				deleteState(agentDir);
+			} catch (err) {
+				return { lines: [...shownSkipped, ...listed, nothing, stateDeleteLine(agentDir, err)], level: "warning" };
+			}
+			return { lines: [...shownSkipped, ...listed, `${nothing} The opt-in record is deleted.`] };
 		}
 		const next = applyChanges(settings.compaction, back);
+		let deleteError: unknown;
 		const result = await confirmAndWrite("reset", args, ctx, deps, {
 			path,
 			expected: settings.compaction,
@@ -335,11 +387,20 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 			fileHead: skipped,
 			title: "Reset the smart-compaction threshold?",
 			existed,
+			// Inside the lock: the state file goes away together with the write of settings.json.
+			afterWrite: () => {
+				try {
+					deleteState(agentDir);
+				} catch (err) {
+					deleteError = err;
+				}
+			},
 		});
-		if (!result.written) return { lines: result.lines };
-		deleteState(agentDir);
+		if (!result.written) return { lines: result.lines, level: result.level };
 		// In print mode, stdout already lists each skipped value before the write. The result does not list them again.
-		return { lines: [...(ctx.hasUI ? capped(skipped) : []), ...result.lines], reload: ctx.hasUI };
+		const lines = [...(ctx.hasUI ? capped(skipped) : []), ...result.lines];
+		if (deleteError !== undefined) return { lines: [...lines, stateDeleteLine(agentDir, deleteError)], level: "warning", reload: ctx.hasUI };
+		return { lines, reload: ctx.hasUI };
 	});
 }
 
@@ -409,8 +470,10 @@ function partsOn(state: ExtensionState): string[] {
 	const s = state.switches;
 	const parts = [s.summary === "off" ? "summary off" : s.style === "ste" ? "STE summary" : "plain summary"];
 	if (s.trigger !== "off") parts.push("context notes");
-	if (state.tool !== "off" && s.trigger !== "off") parts.push("compact_context");
-	if (state.cachedSummary?.mode !== "off") parts.push("cached summary");
+	// The cached summary works only through compact_context.
+	const tool = s.trigger !== "off" && state.tool !== "off" && state.tool !== "not available";
+	if (tool) parts.push("compact_context");
+	if (tool && state.cachedSummary?.mode !== "off") parts.push("cached summary");
 	if (s.reasoning !== "keep") parts.push("reasoning removal");
 	return parts;
 }
@@ -440,6 +503,7 @@ export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[]
 		}
 	}
 	if (record.error) lines.push(`Threshold: unknown opt-in, the state file is not valid. Run /smart-compaction details.`);
+	else if (start !== undefined && !enabled) lines.push(`Threshold: none, automatic compaction is off.\n${CODES.SC_COMPACTION_OFF.fix} (SC_COMPACTION_OFF)`);
 	else if (start === undefined) lines.push(`Threshold: no model selected.${record.state ? "" : ` ${optInHint}`}`);
 	else if (!record.state) lines.push(`Threshold: pi default, ${fmt(start)} tokens. ${optInHint}`);
 	else {
@@ -507,9 +571,21 @@ export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[
 		return lines;
 	}
 	const model = ctx.model;
+	let effective: EffectiveCompaction | undefined;
+	let loadError: string | undefined;
 	if (model && isValidWindow(model.contextWindow)) {
+		try {
+			effective = settings.getCompactionSettings(model);
+		} catch (err) {
+			loadError = (err as Error).message;
+		}
+	}
+	if (model && isValidWindow(model.contextWindow) && loadError !== undefined) {
 		const key = `${model.provider}/${model.id}`;
-		const effective = settings.getCompactionSettings(model);
+		lines.push(`Model: ${key}, window ${fmt(model.contextWindow)}.`);
+		lines.push(`Compaction settings: do not load for ${key} (${loadError}). (SC_SETTINGS_LOAD)`, cachedSummaryStatusLine(state));
+	} else if (model && isValidWindow(model.contextWindow) && effective) {
+		const key = `${model.provider}/${model.id}`;
 		const wanted = modelValues(model.contextWindow, policy);
 		const start = compactionStart(model.contextWindow, effective.reserveTokens);
 		lines.push(`Model: ${key}, window ${fmt(model.contextWindow)}.`);
@@ -525,11 +601,19 @@ export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[
 	}
 	const models = listModels(ctx).filter((m) => isValidWindow(m.contextWindow));
 	let drift = 0;
+	let failed = 0;
 	for (const m of models) {
-		const effective = settings.getCompactionSettings(m);
-		if (!effective.enabled || compactionStart(m.contextWindow, effective.reserveTokens) !== modelValues(m.contextWindow, policy).threshold) drift++;
+		let values: EffectiveCompaction;
+		try {
+			values = settings.getCompactionSettings(m);
+		} catch {
+			failed++;
+			continue;
+		}
+		if (!values.enabled || compactionStart(m.contextWindow, values.reserveTokens) !== modelValues(m.contextWindow, policy).threshold) drift++;
 	}
-	lines.push(`Registry: ${fmt(models.length)} models, ${fmt(drift)} with drift.`, ...otherPackagesLines(state));
+	const notLoaded = failed > 0 ? `, ${fmt(failed)} with settings that do not load` : "";
+	lines.push(`Registry: ${fmt(models.length)} models, ${fmt(drift)} with drift${notLoaded}.`, ...otherPackagesLines(state));
 	return lines;
 }
 

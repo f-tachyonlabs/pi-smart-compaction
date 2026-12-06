@@ -13,6 +13,10 @@ export const CODES = {
 		meaning: "smart-compaction-state.json is not valid. apply and reset stop until you fix it.",
 		fix: "Fix {file}, or delete it. The backups folder next to settings.json keeps each earlier settings.json.",
 	},
+	SC_STATE_DELETE: {
+		meaning: "reset wrote settings.json, but the delete of smart-compaction-state.json failed.",
+		fix: "Delete {file} by hand. settings.json already has the old values.",
+	},
 	SC_STATE_WRITE: {
 		meaning: "apply wrote settings.json, but the write of smart-compaction-state.json failed. reset cannot undo this apply.",
 		fix: "To undo this apply, copy the backup back to settings.json. Then check the permissions of the agent folder.",

@@ -254,7 +254,7 @@ export function withSettingsLock<T>(settingsPath: string, fn: () => T, opts: { w
  * - Copy the old file to <backupDir>/settings.json.<stamp>.smart-compaction. A missing file gets no backup.
  * - Write a temporary file and rename it over the target of a link, so a symlinked settings.json stays a link.
  * Other keys and their order stay. A write error throws SC_SETTINGS_WRITE that names the backup.
- * duringLock is for tests: it runs first inside the lock.
+ * duringLock is for tests: it runs first inside the lock. afterWrite runs after the rename, inside the lock; it must not throw.
  */
 export function writeSettingsChecked(
 	settingsPath: string,
@@ -263,6 +263,7 @@ export function writeSettingsChecked(
 	backupDir: string,
 	now: Date = new Date(),
 	duringLock?: () => void,
+	afterWrite?: () => void,
 ): { backup?: string } {
 	return withSettingsLock(settingsPath, () => {
 		duringLock?.();
@@ -291,6 +292,8 @@ export function writeSettingsChecked(
 			const saved = backup ? ` The backup is ${backup}.` : "";
 			throw new ScError("SC_SETTINGS_WRITE", `the write of ${settingsPath} failed: ${(err as Error).message}.${saved}`, CODES.SC_SETTINGS_WRITE.fix.replace("{path}", settingsPath));
 		}
+		// The caller catches its own errors: settings.json has the new values now.
+		afterWrite?.();
 		return backup ? { backup } : {};
 	});
 }

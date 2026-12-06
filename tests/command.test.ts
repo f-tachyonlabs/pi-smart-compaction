@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { register } from "../lib/extension.ts";
 import { DEFAULT_POLICY, type ModelInfo, buildCompactionBlock, resolveValue } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import type { ExtensionState } from "../lib/shared.ts";
+import * as stateModule from "../lib/state.ts";
 import { DEFAULT_SWITCHES, type SwitchName } from "../lib/switches.ts";
 import { fakePi } from "./fakes.ts";
 
@@ -238,6 +239,22 @@ test("details: old settings give the start of pi, its percent of the window, and
 	expect(lines.slice(at + 2, at + 4)).toEqual(["Context notes: 150,000 (15%).", "compact_context: on, minimum 150,000 tokens."]);
 });
 
+test("details: a model whose settings do not load gives one line, and the command goes on", () => {
+	const block = buildCompactionBlock(MODELS) as any;
+	// The current model drifts, and the other model has a value that pi cannot read.
+	block.modelOverrides["anthropic/claude-haiku-5-5"].reserveTokens = 16_384;
+	block.modelOverrides["a/w200k"].reserveTokens = "bad";
+	const dir = agentDir(JSON.stringify({ compaction: block }));
+	const lines = runDetails(context(dir).ctx, deps(dir), onState());
+	expect(lines).toContain("Registry: 2 models, 1 with drift, 1 with settings that do not load.");
+	// The current model does not load.
+	block.modelOverrides["anthropic/claude-haiku-5-5"].reserveTokens = "bad";
+	const bad = agentDir(JSON.stringify({ compaction: block }));
+	const badLines = runDetails(context(bad).ctx, deps(bad), onState());
+	expect(badLines).toContain('Compaction settings: do not load for anthropic/claude-haiku-5-5 (Invalid compaction setting: reserveTokens "bad"). (SC_SETTINGS_LOAD)');
+	expect(badLines).toContain("Registry: 2 models, 0 with drift, 2 with settings that do not load.");
+});
+
 test("details: with no model, the trigger lines follow the model line", () => {
 	const dir = agentDir();
 	const lines = runDetails(context(dir, { model: undefined }).ctx, deps(dir), onState());
@@ -306,6 +323,24 @@ describe("short status and details", () => {
 		const changed = agentDir(JSON.stringify({ compaction: { ...buildCompactionBlock(MODELS), reserveTokens: 20_000 } }));
 		writeState(changed, { ...OPT_IN, version: "0.1.2", changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
 		expect(runStatus(context(changed).ctx, deps(changed), onState())).toHaveLength(2);
+	});
+
+	test("status: compaction off gives SC_COMPACTION_OFF and no advice to run apply", () => {
+		const off = JSON.stringify({ compaction: { ...buildCompactionBlock(MODELS), enabled: false } });
+		for (const optedIn of [true, false]) {
+			const dir = agentDir(off);
+			if (optedIn) writeState(dir, OPT_IN);
+			const lines = runStatus(context(dir).ctx, deps(dir), onState());
+			expect(lines[1]).toBe("Threshold: none, automatic compaction is off.\nSet compaction.enabled to true in settings.json, or delete the key. (SC_COMPACTION_OFF)");
+			expect(lines.join("\n").toLowerCase()).not.toContain("run /smart-compaction apply");
+		}
+	});
+
+	test("status: compact_context and the cached summary show only when the tool is on", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const first = runStatus(context(dir).ctx, deps(dir), onState({ tool: "not available", toolReason: "x" }))[0];
+		expect(first).toBe(`smart-compaction ${VERSION}: on for anthropic/claude-haiku-5-5 (plain summary, context notes, reasoning removal).`);
+		expect(first).not.toContain("cached summary");
 	});
 
 	test("another package: a third line", () => {
@@ -507,18 +542,147 @@ describe("apply and reset", () => {
 		expect(readFileSync(changeFile, "utf8").trim().split("\n")).toHaveLength(3_400);
 	});
 
-	test("no UI and no --yes: no write; stdout has each change and the --yes command, and the exit code stays 0", async () => {
+	test("print mode, apply without --yes: no write; stderr has each change and the --yes command, and the exit code is 1", async () => {
 		const text = JSON.stringify(OLD);
 		const dir = agentDir(text);
 		const { d, out, err, exitCodes } = applyDeps(dir);
 		await runApply([], printContext(dir).ctx, d, stateFor(dir));
 		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
-		const printed = out.join("");
+		const printed = err.join("");
 		expect(printed).toContain(`${HAIKU_KEY} reserveTokens: absent → 400,001`);
 		expect(printed.trimEnd()).toEndWith("(SC_NEEDS_YES)");
 		expect(printed).toContain("Run /smart-compaction apply --yes to write these changes.");
-		expect([err, exitCodes]).toEqual([[], []]);
+		expect([out, exitCodes]).toEqual([[], [1]]);
 		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	test("print mode, reset without --yes: no write; stderr has SC_NEEDS_YES, the exit code is 1, and the state file stays", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const text = readFileSync(settingsPath(dir), "utf8");
+		const { d, out, err, exitCodes } = applyDeps(dir);
+		await runReset([], printContext(dir).ctx, d, stateFor(dir));
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
+		expect(err.join("").trimEnd()).toEndWith("(SC_NEEDS_YES)");
+		expect([out, exitCodes]).toEqual([[], [1]]);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(true);
+	});
+
+	test("print mode without --yes: the paths that change only the state file stop too", async () => {
+		const version = VERSION;
+		// 0 settings changes and no state file.
+		const fresh = agentDir();
+		let p = applyDeps(fresh);
+		await runApply([], printContext(fresh).ctx, p.d, stateFor(fresh));
+		expect(p.err.join("").trimEnd()).toEndWith("(SC_NEEDS_YES)");
+		expect([p.out, p.exitCodes]).toEqual([[], [1]]);
+		expect(existsSync(join(fresh, STATE_FILE))).toBe(false);
+		// 0 settings changes and a state file of another version, or of another policy.
+		for (const record of [
+			{ version: "0.1.1", time: "t", policy: DEFAULT_POLICY, changes: [] },
+			{ version, time: "t", policy: { ...DEFAULT_POLICY, ceilingPercent: 55 }, changes: [] },
+		]) {
+			const dir = agentDir();
+			const before = `${JSON.stringify(record)}\n`;
+			writeFileSync(join(dir, STATE_FILE), before);
+			p = applyDeps(dir);
+			await runApply([], printContext(dir).ctx, p.d, stateFor(dir));
+			expect(p.err.join("").trimEnd()).toEndWith("(SC_NEEDS_YES)");
+			expect(p.exitCodes).toEqual([1]);
+			expect(readFileSync(join(dir, STATE_FILE), "utf8")).toBe(before);
+			// With --yes: the state file gets the version and the policy of this run, and the exit code stays 0.
+			p = applyDeps(dir);
+			await runApply(["--yes"], printContext(dir).ctx, p.d, stateFor(dir));
+			expect(p.exitCodes).toEqual([]);
+			expect(p.out.join("")).toContain("Up to date: settings.json already has the policy values.");
+			expect(readState(dir).state).toMatchObject({ version, policy: DEFAULT_POLICY });
+		}
+		// 0 changes and a state file of the same version and policy: up to date, exit code 0, and the file does not change.
+		const same = agentDir();
+		const text = `${JSON.stringify({ version, time: "t", policy: DEFAULT_POLICY, changes: [] })}\n`;
+		writeFileSync(join(same, STATE_FILE), text);
+		p = applyDeps(same);
+		await runApply([], printContext(same).ctx, p.d, stateFor(same));
+		expect(p.out.join("")).toBe("Up to date: settings.json already has the policy values.\n");
+		expect([p.err, p.exitCodes]).toEqual([[], []]);
+		expect(readFileSync(join(same, STATE_FILE), "utf8")).toBe(text);
+		// reset with nothing to put back: SC_NEEDS_YES, exit code 1, and the state file stays. With --yes, the file goes away.
+		const dir = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		writeFileSync(settingsPath(dir), JSON.stringify(OLD));
+		p = applyDeps(dir);
+		await runReset([], printContext(dir).ctx, p.d, stateFor(dir));
+		expect(p.err.join("").trimEnd()).toEndWith("(SC_NEEDS_YES)");
+		expect(p.exitCodes).toEqual([1]);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(true);
+		p = applyDeps(dir);
+		await runReset(["--yes"], printContext(dir).ctx, p.d, stateFor(dir));
+		expect(p.exitCodes).toEqual([]);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	test("two apply runs: the second does not lose the undo records of the first", async () => {
+		// Apply A wrote settings.json. Apply B read the old state file and the new settings.json (0 changes). Then A wrote its
+		// state file. B writes the state file under the lock, after a new read: the records of A stay.
+		const dir = agentDir(JSON.stringify(OLD));
+		const first = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(first).ctx, applyDeps(first).d, stateFor(first));
+		writeFileSync(settingsPath(dir), readFileSync(settingsPath(first), "utf8"));
+		const records = readState(first).state.changes;
+		expect(records.length).toBeGreaterThan(0);
+		const p = applyDeps(dir);
+		const d = { ...p.d, duringLock: () => writeFileSync(join(dir, STATE_FILE), readFileSync(join(first, STATE_FILE), "utf8")) };
+		await runApply(["--yes"], printContext(dir).ctx, d, stateFor(dir));
+		expect(p.exitCodes).toEqual([]);
+		expect(readState(dir).state.changes).toEqual(records);
+	});
+
+	test("apply: the state write runs under the settings lock, after a new read of the state file", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const other = { model: "x/other", field: "reserveTokens", old: 1, new: 2 };
+		const p = applyDeps(dir);
+		let locked = false;
+		const d = {
+			...p.d,
+			duringLock: () => {
+				locked = existsSync(`${settingsPath(dir)}.lock`);
+				// Another apply wrote the state file after the read of this apply.
+				writeFileSync(join(dir, STATE_FILE), JSON.stringify({ version: "0.1.2", time: "t", policy: DEFAULT_POLICY, changes: [other] }));
+			},
+		};
+		await runApply(["--yes"], printContext(dir).ctx, d, stateFor(dir));
+		expect(locked).toBe(true);
+		const changes = readState(dir).state.changes;
+		expect(changes[0]).toEqual(other);
+		expect(changes).toContainEqual({ model: HAIKU_KEY, field: "reserveTokens", old: null, new: 400_001 });
+	});
+
+	test("reset: a failed delete of the state file after the write gives SC_STATE_DELETE, the backup path, and a reload", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const spy = spyOn(stateModule, "deleteState").mockImplementation(() => {
+			throw new Error("EACCES: test");
+		});
+		try {
+			const ui = uiContext(dir);
+			const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+			expect(haikuReserve(dir)).toBeUndefined();
+			const text = lines.join("\n");
+			expect(text).toContain("Backup: ");
+			expect(text).toContain("(SC_STATE_DELETE)");
+			expect(text).toContain(`Delete ${join(dir, STATE_FILE)} by hand. settings.json already has the old values.`);
+			expect(ui.notes.at(-1)?.[1]).toBe("warning");
+			expect(ui.reloads()).toBe(1);
+			// The early return: settings.json has none of the values that apply wrote.
+			await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+			writeFileSync(settingsPath(dir), JSON.stringify(OLD));
+			const early = uiContext(dir);
+			const earlyLines = await runReset([], early.ctx, applyDeps(dir).d, stateFor(dir));
+			expect(earlyLines.join("\n")).toContain("(SC_STATE_DELETE)");
+			expect(early.notes.at(-1)?.[1]).toBe("warning");
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	test("no UI and --yes: the write; stdout lists each change; no reload", async () => {

@@ -48,6 +48,8 @@ export interface Deps {
 	printErr?: (text: string) => void;
 	/** Set the exit code of print mode. The default sets process.exitCode. */
 	setExitCode?: (code: number) => void;
+	/** For tests: it runs first inside the lock of settings.json, in apply and reset. */
+	duringLock?: () => void;
 }
 
 /** The state that the /smart-compaction command reads. */
