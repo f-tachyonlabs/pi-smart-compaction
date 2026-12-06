@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  # Each Monday: a new pi release can break the package without a change in this repo.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: bun tests (${{ matrix.os }}, pi ${{ matrix.pi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        pi: ["1.7.0", "latest"]
+        # Windows: some tests use Unix file modes and symlinks. This row reports the result, but a failure does not fail CI.
+        include:
+          - os: windows-latest
+            pi: "1.7.0"
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: bun install --frozen-lockfile
+      - name: Use the newest pi
+        if: matrix.pi == 'latest'
+        shell: bash
+        run: |
+          bun add -d @earendil-works/pi-coding-agent@latest
+          echo "PI_EXPECTED_VERSION=$(node -p "require('./node_modules/@earendil-works/pi-coding-agent/package.json').version")" >> "$GITHUB_ENV"
+      - run: bun run test
+
+  load:
+    name: load check (pi ${{ matrix.pi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.7.0", "latest"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: bun install --frozen-lockfile
+      - name: Use the newest pi
+        if: matrix.pi == 'latest'
+        run: bun add -d @earendil-works/pi-coding-agent@latest
+      - run: scripts/load-check.sh . node_modules/.bin/pi
+
+  rust:
+    name: measure tool (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: measure
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  privacy:
+    name: privacy scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun run privacy

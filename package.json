@@ -13,7 +13,9 @@
     "extensions": ["./extensions/smart-compaction.ts"]
   },
   "scripts": {
-    "test": "bun test ./tests"
+    "test": "bun test ./tests",
+    "privacy": "bun scripts/privacy-scan.ts",
+    "check": "bun test ./tests && bun scripts/privacy-scan.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
