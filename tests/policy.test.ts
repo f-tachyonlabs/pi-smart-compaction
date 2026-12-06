@@ -105,7 +105,9 @@ describe("noteValues", () => {
 		// A note must be less than the threshold.
 		[1_000_000, 150_000, []],
 	];
-	const notes = (items: Array<[number, number, number]>) => items.map(([index, percent, tokens]) => ({ index, percent, tokens }));
+	const rankOf = (position: number, count: number) => (position === count - 1 ? "last" : position === 0 ? "first" : "middle");
+	const notes = (items: Array<[number, number, number]>) =>
+		items.map(([index, percent, tokens], position) => ({ index, percent, tokens, rank: rankOf(position, items.length) }));
 	for (const [window, threshold, items] of rows) {
 		test(`window ${window}, threshold ${threshold}`, () => {
 			expect(noteValues(window, threshold)).toEqual(notes(items));
@@ -116,6 +118,17 @@ describe("noteValues", () => {
 		expect(noteValues(100_000, 60_000, { ...DEFAULT_POLICY, noteFloor: 1_000 })).toEqual(
 			notes([[0, 15, 15_000], [1, 25, 25_000], [2, 40, 40_000]]),
 		);
+	});
+
+	test("the rank comes from the position after the floor and the threshold", () => {
+		const ranks = (window: number, threshold: number, p = DEFAULT_POLICY) => noteValues(window, threshold, p).map((note) => note.rank);
+		expect(ranks(1_000_000, 600_000, { ...DEFAULT_POLICY, notePercents: [20, 35] })).toEqual(["first", "last"]);
+		expect(noteValues(400_000, 240_000).map((note) => [note.tokens, note.rank])).toEqual([
+			[100_000, "first"],
+			[160_000, "last"],
+		]);
+		expect(ranks(1_000_000, 600_000, { ...DEFAULT_POLICY, notePercents: [30] })).toEqual(["last"]);
+		expect(ranks(1_000_000, 600_000)).toEqual(["first", "middle", "last"]);
 	});
 });
 

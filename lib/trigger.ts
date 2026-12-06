@@ -66,14 +66,21 @@ export function crossedNote(notes: Note[], last: number | undefined, tokens: num
 	for (const note of notes) {
 		// The new value reaches the note, and the last value did not reach it.
 		if (!reaches(tokens, note) || reaches(last, note)) continue;
-		if (!highest || note.tokens > highest.tokens) highest = note;
+		// On a tie, the later note wins: it has the higher rank.
+		if (!highest || note.tokens >= highest.tokens) highest = note;
 	}
 	return highest;
 }
 
-/** The text of a note with the token count, the percent of the window, and the threshold. An index above the last text selects the last text. */
+/**
+ * The text of a note with the token count, the percent of the window, and the threshold.
+ * The rank selects the text: "first" the first text, "middle" the second text, "last" the last text.
+ * With fewer texts, a rank uses the last text that exists.
+ */
 export function noteText(texts: TriggerTexts, note: Note, tokens: number, window: number, threshold: number): string {
-	const text = texts.notes[Math.min(note.index, texts.notes.length - 1)];
+	const last = texts.notes.length - 1;
+	const position = note.rank === "first" ? 0 : note.rank === "middle" ? 1 : last;
+	const text = texts.notes[Math.min(position, last)];
 	return fillText(text, { tokens, percent: percentOf(tokens, window), threshold });
 }
 
@@ -191,8 +198,8 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 		const model = ctx.model;
 		if (!model || isVirtualModel(model) || !isValidWindow(model.contextWindow)) return;
 		const tokens = ctx.getContextUsage?.()?.tokens;
-		// Right after a compaction, pi does not know the size (null). Then the base stays.
-		if (typeof tokens !== "number") return;
+		// Right after a compaction, pi does not know the size (null). Then the base stays. A value that is not finite also keeps the base.
+		if (typeof tokens !== "number" || !Number.isFinite(tokens)) return;
 		const previous = last;
 		last = previous === undefined ? tokens : Math.max(previous, tokens);
 		if (compacted) {

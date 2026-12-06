@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { register } from "../lib/extension.ts";
 import { type PrepareCompaction, importPrepareCompaction } from "../lib/pi-internal.ts";
-import { type EffectiveCompaction, noteValues } from "../lib/policy.ts";
+import { DEFAULT_POLICY, type EffectiveCompaction, noteValues } from "../lib/policy.ts";
 import { CACHED_SUMMARY_ENV, REASONING_ENV, SUMMARY_ENV, TRIGGER_ENV } from "../lib/shared.ts";
 import { addUsage } from "../lib/cached-summary.ts";
 import { TRIGGER_FALLBACK } from "../lib/texts.ts";
@@ -144,11 +144,57 @@ describe("notes", () => {
 		expect(crossedNote(notes, 420_000, 100_000)).toBeUndefined();
 	});
 
-	test("noteText uses the last text for an index above the last text", () => {
-		const note = { index: 5, percent: 90, tokens: 900_000 };
-		expect(noteText(TRIGGER_FALLBACK, note, 910_000, 1_000_000, 600_000)).toBe(
+	test("noteText: the rank selects the text, and a short text list gives its last text to the middle note", () => {
+		const note = (rank: "first" | "middle" | "last") => ({ index: 5, percent: 90, tokens: 900_000, rank });
+		expect(noteText(TRIGGER_FALLBACK, note("last"), 910_000, 1_000_000, 600_000)).toBe(
 			"Context note: the context has 910,000 tokens, 91% of the window. pi compacts automatically at 600,000 tokens. Call compact_context at the next natural break. If the task ends soon, call it at the end of the task.",
 		);
+		expect(noteText(TRIGGER_FALLBACK, note("first"), 910_000, 1_000_000, 600_000)).toContain("Do not compact only because of this note.");
+		expect(noteText(TRIGGER_FALLBACK, note("middle"), 910_000, 1_000_000, 600_000)).toContain("decide whether to call compact_context");
+		const one = { ...TRIGGER_FALLBACK, notes: ["ONLY {tokens}"] };
+		expect(noteText(one, note("middle"), 910_000, 1_000_000, 600_000)).toBe("ONLY 910,000");
+		expect(noteText(one, note("first"), 910_000, 1_000_000, 600_000)).toBe("ONLY 910,000");
+	});
+
+	test("crossedNote: two notes with the same token count give the later note", () => {
+		const notes = noteValues(100_000, 60_000, { ...DEFAULT_POLICY, notePercents: [20, 20.0001], noteFloor: 1_000 });
+		expect(notes.map((note) => [note.tokens, note.rank])).toEqual([
+			[20_000, "first"],
+			[20_000, "last"],
+		]);
+		expect(crossedNote(notes, 10_000, 30_000)).toBe(notes[1]);
+	});
+
+	test("notes: with notePercents [20, 35], the note at 35% says to call compact_context", async () => {
+		const d = join(TMP, "notes-20-35");
+		cpSync(join(PKG, "policy"), join(d, "policy"), { recursive: true });
+		writeFileSync(join(d, "config.json"), JSON.stringify({ notePercents: [20, 35] }));
+		const { step } = setup({ pkgDir: d });
+		await step(300_000);
+		const result: any = await step(360_000);
+		expect(result.entries[0].content).toContain("Call compact_context at the next natural break");
+	});
+
+	test("notes: the growth rule does not change the rank", async () => {
+		const { pi, ctx, step } = setup();
+		await pi.emit("session_compact", COMPACT_EVENT, ctx);
+		// The base 200,000 times 1.5 is 300,000. Only the 400,000 note counts, and it keeps its rank "last".
+		await step(200_000);
+		expect(await step(420_000)).toEqual({ entries: [noteEntry(NOTE_420K)] });
+		const other = setup();
+		await other.pi.emit("session_compact", COMPACT_EVENT, other.ctx);
+		// The base 110,000 gives 165,000, so the 150,000 note does not count. The 250,000 note keeps its rank "middle".
+		await other.step(110_000);
+		expect(await other.step(260_000)).toEqual({ entries: [noteEntry(NOTE_260K)] });
+	});
+
+	test("a token count that is not a finite number does not change the last measurement", async () => {
+		const { step } = setup();
+		await step(100_000);
+		expect(await step(Number.NaN)).toBeUndefined();
+		expect(await step(160_000)).toEqual({ entries: [noteEntry(NOTE_160K)] });
+		expect(await step(170_000)).toBeUndefined();
+		expect(await step(180_000)).toBeUndefined();
 	});
 
 	test("the first measurement sets the base and gives no note", async () => {
@@ -309,10 +355,10 @@ describe("notes", () => {
 		expect(await step(160_000, "completed", [earlier])).toEqual({ entries: [earlier, noteEntry(NOTE_160K)] });
 	});
 
-	test("old settings (threshold 200,000): only the 150,000 note counts, and the text has the threshold of pi", async () => {
+	test("old settings (threshold 200,000): only the 150,000 note counts, it is the last note, and the text has the threshold of pi", async () => {
 		const { step } = setup({ eff: { ...EFF, reserveTokens: 800_001 } });
 		await step(100_000);
-		const text = NOTE_160K.replace("at 600,000 tokens", "at 200,000 tokens");
+		const text = NOTE_420K.replace("420,000 tokens, 42%", "160,000 tokens, 16%").replace("at 600,000 tokens", "at 200,000 tokens");
 		expect(text).toContain("pi compacts automatically at 200,000 tokens.");
 		expect(await step(160_000)).toEqual({ entries: [noteEntry(text)] });
 		expect(await step(260_000)).toBeUndefined();

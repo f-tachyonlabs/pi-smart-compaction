@@ -110,7 +110,7 @@ describe("README", () => {
 
 		test("note: the second note at 250,000 tokens of a 1M window, with the threshold 600,000", () => {
 			const { texts } = loadTriggerTexts(PKG);
-			expect(sample("note")).toBe(noteText(texts, { index: 1, percent: 25, tokens: 250_000 }, 250_000, 1_000_000, 600_000));
+			expect(sample("note")).toBe(noteText(texts, { index: 1, percent: 25, tokens: 250_000, rank: "middle" }, 250_000, 1_000_000, 600_000));
 		});
 
 		test("tool: a compact_context call with a keep value, and the tool result", () => {

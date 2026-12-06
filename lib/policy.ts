@@ -51,10 +51,12 @@ export interface ModelValues {
 
 /** One context note. */
 export interface Note {
-	/** The position in notePercents. It selects the note text. */
+	/** The position in notePercents. */
 	index: number;
 	percent: number;
 	tokens: number;
+	/** The position among the notes that count for the window and the threshold. It selects the note text. */
+	rank: "first" | "middle" | "last";
 }
 
 export interface ModelInfo {
@@ -218,11 +220,16 @@ export function summaryWordLimit(window: unknown, p: Policy = DEFAULT_POLICY): n
 /**
  * The context notes for one window and one threshold, in the sequence of notePercents.
  * A note counts only if it is at least noteFloor and less than the threshold.
+ * The rank comes from the position in the result: the last note is "last", also when it is the only note.
  */
 export function noteValues(window: number, threshold: number, p: Policy = DEFAULT_POLICY): Note[] {
-	return p.notePercents
+	const counted = p.notePercents
 		.map((percent, index) => ({ index, percent, tokens: Math.floor((window * percent) / 100) }))
 		.filter((note) => note.tokens >= p.noteFloor && note.tokens < threshold);
+	return counted.map((note, position) => ({
+		...note,
+		rank: position === counted.length - 1 ? "last" : position === 0 ? "first" : "middle",
+	}));
 }
 
 /** The tool minimum, in tokens: the first note that counts. If no note counts, half the threshold. */
