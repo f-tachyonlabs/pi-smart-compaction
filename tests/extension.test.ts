@@ -231,15 +231,15 @@ describe("texts", () => {
 		const d = tmpDir();
 		const t = loadTriggerTexts(d);
 		expect(t.texts).toBe(TRIGGER_FALLBACK);
-		expect(t.error).toBe(`${join(d, "policy/trigger-texts.json")}: the file is missing. The built-in texts apply.`);
+		expect(t.error).toBe(`smart-compaction: ${join(d, "policy/trigger-texts.json")}: the file is missing.\nInstall the package again. The built-in text applies. (SC_TEXT_FILE)`);
 	});
 
 	test("a trigger file that does not parse gives the built-in texts and an error", () => {
 		const { d, file } = triggerFile("{ bad json");
 		const t = loadTriggerTexts(d);
 		expect(t.texts).toBe(TRIGGER_FALLBACK);
-		expect(t.error).toStartWith(`${file}: the file does not parse (`);
-		expect(t.error).toEndWith("). The built-in texts apply.");
+		expect(t.error).toStartWith(`smart-compaction: ${file}: the file does not parse (`);
+		expect(t.error).toEndWith(").\nInstall the package again. The built-in text applies. (SC_TEXT_FILE)");
 	});
 
 	test("a missing key, a wrong type, or an empty value gives the built-in texts and an error that names the key", () => {
@@ -256,13 +256,13 @@ describe("texts", () => {
 		for (const [key, value] of cases) {
 			const { d, file } = triggerFile(JSON.stringify({ ...TRIGGER_FALLBACK, [key]: value }));
 			const t = loadTriggerTexts(d);
-			expect([key, value, t.error]).toEqual([key, value, `${file}: "${key}" is missing or empty. The built-in texts apply.`]);
+			expect([key, value, t.error]).toEqual([key, value, `smart-compaction: ${file}: "${key}" is missing or empty.\nInstall the package again. The built-in text applies. (SC_TEXT_FILE)`]);
 			expect(t.texts).toBe(TRIGGER_FALLBACK);
 		}
 		// A file with the JSON value null has no keys. The loader does not throw.
 		const { d, file } = triggerFile("null");
 		const t = loadTriggerTexts(d);
-		expect(t.error).toBe(`${file}: "toolLabel" is missing or empty. The built-in texts apply.`);
+		expect(t.error).toBe(`smart-compaction: ${file}: "toolLabel" is missing or empty.\nInstall the package again. The built-in text applies. (SC_TEXT_FILE)`);
 		expect(t.texts).toBe(TRIGGER_FALLBACK);
 	});
 });
@@ -408,7 +408,7 @@ describe("summary", () => {
 		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
 		expect(result).toBeUndefined();
 		expect(count).toBe(2);
-		expect(notes).toEqual([[`smart-compaction: the summary failed: ${CAP}. pi now tries its default summary.`, "warning"]]);
+		expect(notes).toEqual([[`smart-compaction: the summary failed: ${CAP}. pi now tries its default summary.\nNo action needed. Report the error if it repeats. (SC_SUMMARY_FAILED)`, "warning"]]);
 	});
 
 	test("token cap with an aborted signal: no retry and no warning", async () => {
@@ -469,7 +469,7 @@ describe("summary", () => {
 		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
 		expect(result).toBeUndefined();
 		expect(count).toBe(1);
-		expect(notes).toEqual([["smart-compaction: the summary failed: boom. pi now tries its default summary.", "warning"]]);
+		expect(notes).toEqual([["smart-compaction: the summary failed: boom. pi now tries its default summary.\nNo action needed. Report the error if it repeats. (SC_SUMMARY_FAILED)", "warning"]]);
 	});
 
 	test("fallback: an error before the summary call → no result and one warning", async () => {
@@ -487,7 +487,7 @@ describe("summary", () => {
 		const result = await pi.emit("session_before_compact", { preparation: preparation(), branchEntries: [], signal: new AbortController().signal }, ctx);
 		expect(result).toBeUndefined();
 		expect(count).toBe(0);
-		expect(notes).toEqual([["smart-compaction: the summary failed: no levels. pi now tries its default summary.", "warning"]]);
+		expect(notes).toEqual([["smart-compaction: the summary failed: no levels. pi now tries its default summary.\nNo action needed. Report the error if it repeats. (SC_SUMMARY_FAILED)", "warning"]]);
 	});
 
 	test("fallback: an aborted signal → no result and no warning", async () => {
@@ -557,7 +557,7 @@ describe("warnings", () => {
 		await pi.emit("model_select", { model: HAIKU }, ctx);
 		await pi.emit("model_select", { model: HAIKU }, ctx);
 		expect(notes).toEqual([
-			["Compaction for anthropic/claude-haiku-5-5 starts at 983,617 tokens. The smart-compaction policy is 600,000. Run /smart-compaction apply. If a trusted project sets this value, change the value there.", "warning"],
+			["smart-compaction: Compaction for anthropic/claude-haiku-5-5 starts at 983,617 tokens. The smart-compaction policy is 600,000.\nRun /smart-compaction apply. If a trusted project sets this value, change it there. (SC_DRIFT)", "warning"],
 		]);
 	});
 
@@ -660,7 +660,7 @@ describe("retry callbacks of the package summary", () => {
 		const callbacks = calls[0][10];
 		expect(typeof callbacks?.onRetryScheduled).toBe("function");
 		callbacks.onRetryScheduled(1, 3, 2_000, "overloaded");
-		expect(notes).toEqual([["smart-compaction: summary attempt 1 of 3 failed (overloaded). pi tries again in 2 s.", "warning"]]);
+		expect(notes).toEqual([["smart-compaction: summary attempt 1 of 3 failed (overloaded). pi tries again in 2 s.\nNo action needed. (SC_SUMMARY_RETRY)", "warning"]]);
 	});
 
 	test("without a UI, a scheduled retry gives no note and no error", async () => {

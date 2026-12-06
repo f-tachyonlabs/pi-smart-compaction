@@ -218,7 +218,7 @@ test("status: old settings give the start of pi, its percent of the window, and 
 	const lines = runStatus(context(dir).ctx, deps(dir), onState());
 	const at = lines.findIndex((line) => line.startsWith("Compaction:"));
 	expect(lines[at]).toBe("Compaction: on, starts at 200,000 tokens (20% of the window; threshold 600,000), reserveTokens 800,001, keepRecentTokens 40,000.");
-	expect(lines[at + 1]).toStartWith("Drift: Compaction for anthropic/claude-haiku-5-5 starts at 200,000 tokens.");
+	expect(lines[at + 1]).toStartWith("Drift: smart-compaction: Compaction for anthropic/claude-haiku-5-5 starts at 200,000 tokens.");
 	expect(lines.slice(at + 2, at + 4)).toEqual(["Context notes: 150,000 (15%).", "compact_context: on, minimum 150,000 tokens."]);
 });
 

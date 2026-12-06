@@ -199,7 +199,7 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		const toolResults = messagesOf(entries).filter((message) => message.role === "toolResult" && message.toolName === "compact_context");
 		expect(toolResults[0].isError).toBe(true);
 		expect(textOf(toolResults[0])).toMatch(
-			/^compact_context did not run: the context has [\d,]+ tokens\. A compaction is useful only above 15,000 tokens\.$/,
+			/^compact_context did not run: the context has [\d,]+ tokens\. A compaction is useful only above 15,000 tokens\. \(SC_TOOL_TOO_SMALL\)$/,
 		);
 
 		// S2 crosses 15,000 (the first note). S3 crosses 25,000 and 40,000 (one note with the text of 40,000).

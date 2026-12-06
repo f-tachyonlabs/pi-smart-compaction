@@ -210,19 +210,19 @@ describe("policyWarnings", () => {
 
 	test("auto-compaction off", () => {
 		expect(policyWarnings("p/m", 1_000_000, { ...on(800_001, 40_000), enabled: false }, 22_000)).toEqual([
-			"Automatic compaction is off in the settings. The smart-compaction policy needs it on.",
+			"smart-compaction: Automatic compaction is off in the settings. The smart-compaction policy needs it on.\nSet compaction.enabled to true in settings.json, or delete the key. (SC_COMPACTION_OFF)",
 		]);
 	});
 
 	test("late start", () => {
 		expect(policyWarnings("p/m", 1_000_000, on(16_384, 20_000), 22_000)).toEqual([
-			"Compaction for p/m starts at 983,617 tokens. The smart-compaction policy is 600,000. Run /smart-compaction apply. If a trusted project sets this value, change the value there.",
+			"smart-compaction: Compaction for p/m starts at 983,617 tokens. The smart-compaction policy is 600,000.\nRun /smart-compaction apply. If a trusted project sets this value, change it there. (SC_DRIFT)",
 		]);
 	});
 
 	test("old settings: pi still starts at 200,000 tokens", () => {
 		expect(policyWarnings("p/m", 1_000_000, on(800_001, 40_000), 22_000)).toEqual([
-			"Compaction for p/m starts at 200,000 tokens. The smart-compaction policy is 600,000. Run /smart-compaction apply. If a trusted project sets this value, change the value there.",
+			"smart-compaction: Compaction for p/m starts at 200,000 tokens. The smart-compaction policy is 600,000.\nRun /smart-compaction apply. If a trusted project sets this value, change it there. (SC_DRIFT)",
 		]);
 	});
 
@@ -234,7 +234,7 @@ describe("policyWarnings", () => {
 
 	test("window too small", () => {
 		expect(policyWarnings("p/m", 32_768, on(8_193, 6_144), 22_000)).toEqual([
-			"p/m has a 32,768-token window. The system prompt uses about 22,000 tokens. Compaction cannot keep the context below 24,576 tokens. Use a model with a larger window.",
+			"smart-compaction: p/m has a 32,768-token window. The system prompt uses about 22,000 tokens. Compaction cannot keep the context below 24,576 tokens.\nUse a model with a larger window. (SC_WINDOW_SMALL)",
 		]);
 	});
 

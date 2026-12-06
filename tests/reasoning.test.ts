@@ -353,7 +353,7 @@ describe("the before_provider_request handler", () => {
 		expect(await pi.emit("before_provider_request", { payload: bad() }, ctx)).toBeUndefined();
 		expect(state.reasoning).toEqual({ requests: 0, removedBlocks: 0, markers: 0, unchanged: { error: 1 } });
 		expect(failures()).toHaveLength(1);
-		expect(failures()[0][0]).toEndWith(". pi sent the request unchanged.");
+		expect(failures()[0][0]).toEndWith("\nNo action needed: pi sent the request unchanged. Report the error if it repeats. (SC_REASONING_FAILED)");
 		expect(await pi.emit("before_provider_request", { payload: bad() }, ctx)).toBeUndefined();
 		expect(state.reasoning?.unchanged).toEqual({ error: 2 });
 		expect(failures()).toHaveLength(1);

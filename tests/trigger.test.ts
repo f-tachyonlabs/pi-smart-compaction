@@ -382,7 +382,7 @@ describe("notes", () => {
 		});
 		expect(await step(100_000)).toBeUndefined();
 		expect(await step(160_000)).toBeUndefined();
-		expect(notes).toEqual([["smart-compaction: a context note failed: boom.", "warning"]]);
+		expect(notes).toEqual([["smart-compaction: a context note failed: boom.\nNo action needed. Report the error if it repeats. (SC_NOTE_FAILED)", "warning"]]);
 	});
 
 	test("a bad trigger file gives one load error, and the notes use the built-in texts. With the trigger off, the file does not load", async () => {
@@ -394,7 +394,7 @@ describe("notes", () => {
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		await pi.emit("session_start", { reason: "reload" }, ctx);
 		expect(notes).toHaveLength(1);
-		expect(notes[0][0]).toStartWith(`${file}: the file does not parse (`);
+		expect(notes[0][0]).toStartWith(`smart-compaction: ${file}: the file does not parse (`);
 		expect(notes[0][1]).toBe("warning");
 		await step(100_000);
 		expect(await step(160_000)).toEqual({ entries: [noteEntry(NOTE_160K)] });
@@ -418,10 +418,10 @@ const OPUS = {
 const U = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 /** The result of a successful call of the tool. */
 const PLANNED = { content: [{ type: "text", text: TRIGGER_FALLBACK.toolResult }], details: {} };
-const ALREADY = "compact_context did not run: this step already has a planned compaction.";
-const NO_MEASURE = "compact_context did not run: pi cannot measure the context for this model.";
-const NOT_LOADED = "compact_context did not run: the compaction function of pi did not load. pi compacts automatically at 600,000 tokens.";
-const FAILED = "compact_context failed: boom. The context did not change. pi compacts automatically at 600,000 tokens.";
+const ALREADY = "compact_context did not run: this step already has a planned compaction. (SC_TOOL_PLANNED)";
+const NO_MEASURE = "compact_context did not run: pi cannot measure the context for this model. (SC_TOOL_NO_THRESHOLD)";
+const NOT_LOADED = "compact_context did not run: the compaction function of pi did not load. pi compacts automatically at 600,000 tokens. (SC_TOOL_NOT_AVAILABLE)";
+const FAILED = "compact_context failed: boom. The context did not change. pi compacts automatically at 600,000 tokens. (SC_TOOL_FAILED)";
 const WRITES = "compact_context: pi writes the summary.";
 
 /** The real loader of prepareCompaction from the installed pi. */
@@ -612,14 +612,14 @@ describe("tool", () => {
 	test("automatic compaction off in the settings, and settings that throw", async () => {
 		const off = await toolSetup({ eff: { ...EFF, enabled: false } });
 		off.size(200_000);
-		expect(await errorOf(off.execute())).toBe("compact_context did not run: automatic compaction is off in the settings.");
+		expect(await errorOf(off.execute())).toBe("compact_context did not run: automatic compaction is off in the settings. (SC_TOOL_NO_THRESHOLD)");
 		const bad = await toolSetup({
 			eff: () => {
 				throw new Error("boom");
 			},
 		});
 		bad.size(200_000);
-		expect(await errorOf(bad.execute())).toBe("compact_context did not run: the compaction settings did not load.");
+		expect(await errorOf(bad.execute())).toBe("compact_context did not run: the compaction settings did not load. (SC_TOOL_NO_THRESHOLD)");
 	});
 
 	test("a failed load: the error with the threshold of pi, the state with the reason, and the notes still work", async () => {
@@ -652,13 +652,13 @@ describe("tool", () => {
 	test("a null value (right after a compaction): the recent compaction error", async () => {
 		const { execute, size } = await toolSetup();
 		size(null);
-		expect(await errorOf(execute())).toBe("compact_context did not run: pi compacted the context a short time ago.");
+		expect(await errorOf(execute())).toBe("compact_context did not run: pi compacted the context a short time ago. (SC_TOOL_RECENT)");
 	});
 
 	test("149,999 tokens give the too small error, and 150,000 tokens give a plan", async () => {
 		const { execute, size } = await toolSetup();
 		size(149_999);
-		expect(await errorOf(execute())).toBe("compact_context did not run: the context has 149,999 tokens. A compaction is useful only above 150,000 tokens.");
+		expect(await errorOf(execute())).toBe("compact_context did not run: the context has 149,999 tokens. A compaction is useful only above 150,000 tokens. (SC_TOOL_TOO_SMALL)");
 		size(150_000);
 		expect(await execute()).toEqual(PLANNED);
 	});
@@ -666,12 +666,12 @@ describe("tool", () => {
 	test("old settings: the minimum is 150,000. A 200,000 window with reserveTokens 50,001: the minimum is 75,000", async () => {
 		const old = await toolSetup({ eff: { ...EFF, reserveTokens: 800_001 } });
 		old.size(149_999);
-		expect(await errorOf(old.execute())).toBe("compact_context did not run: the context has 149,999 tokens. A compaction is useful only above 150,000 tokens.");
+		expect(await errorOf(old.execute())).toBe("compact_context did not run: the context has 149,999 tokens. A compaction is useful only above 150,000 tokens. (SC_TOOL_TOO_SMALL)");
 		old.size(150_000);
 		expect(await old.execute()).toEqual(PLANNED);
 		const small = await toolSetup({ eff: { ...EFF, reserveTokens: 50_001 }, ctx: { model: { ...HAIKU, contextWindow: 200_000 } } });
 		small.size(74_999);
-		expect(await errorOf(small.execute())).toBe("compact_context did not run: the context has 74,999 tokens. A compaction is useful only above 75,000 tokens.");
+		expect(await errorOf(small.execute())).toBe("compact_context did not run: the context has 74,999 tokens. A compaction is useful only above 75,000 tokens. (SC_TOOL_TOO_SMALL)");
 		small.size(75_000);
 		expect(await small.execute()).toEqual(PLANNED);
 	});
@@ -737,7 +737,7 @@ describe("tool", () => {
 		size(200_000);
 		expect(await execute()).toEqual(PLANNED);
 		broken = true;
-		const text = "compact_context failed: boom. The context did not change. pi compacts automatically at 200,000 tokens.";
+		const text = "compact_context failed: boom. The context did not change. pi compacts automatically at 200,000 tokens. (SC_TOOL_FAILED)";
 		expect(await step(200_000)).toEqual({ entries: [toolEntry(text)] });
 		expect(notes).toEqual([[text, "warning"]]);
 		expect(calls).toHaveLength(0);
@@ -751,7 +751,7 @@ describe("tool", () => {
 		});
 		size(200_000);
 		await execute();
-		const text = "compact_context failed: Boom. The context did not change. pi compacts automatically at 600,000 tokens.";
+		const text = "compact_context failed: Boom. The context did not change. pi compacts automatically at 600,000 tokens. (SC_TOOL_FAILED)";
 		expect(await step(200_000)).toEqual({ entries: [toolEntry(text)] });
 		expect(notes).toEqual([[text, "warning"]]);
 	});
@@ -774,7 +774,7 @@ describe("tool", () => {
 		const { calls, execute, size, step } = await toolSetup({ eff: { ...EFF, keepRecentTokens: 1_000_000 } });
 		size(200_000);
 		expect(await execute()).toEqual(PLANNED);
-		expect(await step(200_000)).toEqual({ entries: [toolEntry("compact_context did not run: there is nothing to compact.")] });
+		expect(await step(200_000)).toEqual({ entries: [toolEntry("compact_context did not run: there is nothing to compact. (SC_TOOL_NOTHING)")] });
 		expect(calls).toHaveLength(0);
 	});
 
@@ -1256,7 +1256,7 @@ describe("cached summary", () => {
 		const result = await c.run();
 		expect(result.entries[0].details.summarySource).toBe("cache");
 		expect(c.notes).toEqual([
-			["smart-compaction: the cached summary read only 49% of its input from the cache. compact_context uses the pi summary for the rest of this session.", "warning"],
+			["smart-compaction: the cached summary read only 49% of its input from the cache.\nNo action needed: compact_context uses the pi summary until the next session. (SC_CACHED_LOW_SHARE)", "warning"],
 		]);
 		expect(c.state.cachedSummary).toEqual({ mode: "off", offReason: "the cache share was below 50%", cache: 1, fallback: 0 });
 		await c.capture();

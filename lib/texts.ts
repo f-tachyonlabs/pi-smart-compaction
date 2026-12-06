@@ -6,6 +6,7 @@
 // These copies apply when a file is missing or not valid. tests/extension.test.ts checks that they are equal.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CODES, scText } from "./codes.ts";
 
 export const SUMMARY_FALLBACK = "Write this summary in ASD-STE100 Simplified Technical English (STE): one statement in each sentence, active voice, one term for one thing, and no filler.\n\nSize limit: write {{maxWords}} words or fewer. This limit has priority over all other rules here. A longer summary fills the context, and the next summary can then fail.\n\nInside the size limit, completeness has priority over brevity. The summary replaces the earlier conversation. Keep each item that is still relevant:\n- The user's instructions, requirements, and preferences. Keep the exact words when the wording is important.\n- Decisions and the reasons for them.\n- Constraints and limits.\n- Technical findings, measured values, and test results.\n- The state of each task: done, in progress, blocked, and the next steps.\n- Open promises: the actions that the assistant told the user it will do, and did not do yet.\n- Open issues, risks, and questions that have no answer yet.\n- References: file paths, commands, URLs, IDs, versions, configuration keys, and error messages. Write them exactly as they are.\n\nKeep each item from the previous summary that is still relevant. Mark resolved items as resolved. Do not delete facts that later work needs.\n\nIf the summary is near the size limit, make older content shorter first:\n- Write each finished task in one line: the result and the file paths.\n- If a file on disk holds the details, give its path. Do not copy the details.\n- Remove resolved issues and old values that later work does not need.\n- Do not shorten the current task, the open promises, the open issues, or the user's instructions.\n\nDo not change source code, identifiers, quotations, or text that a program must match.";
 
@@ -25,7 +26,7 @@ export function loadTexts(pkgDir: string): { summary: string; cachedSummary: str
 	const pick = (file: string, fallback: string) => {
 		const text = read(file);
 		if (text) return text;
-		errors.push(`${join(pkgDir, file)}: the file is missing or empty. The built-in text applies.`);
+		errors.push(scText("SC_TEXT_FILE", `${join(pkgDir, file)}: the file is missing or empty.`, CODES.SC_TEXT_FILE.fix));
 		return fallback;
 	};
 	const summary = pick("policy/summary-ste.md", SUMMARY_FALLBACK);
@@ -59,17 +60,17 @@ export const TRIGGER_FALLBACK: Readonly<TriggerTexts> = Object.freeze({
 	toolDescription: "Replace the older part of this conversation with a summary. The recent messages stay. Call this tool only at a natural break: at the end of a task or of a step. In keep, write what the summary must keep. The compaction runs after this step. Then continue the task. Context notes tell you the size of the context.",
 	keepDescription: "What the summary must keep: the current task, decisions, open promises, open issues, file paths, and the next steps. Write a short list of 300 words or fewer.",
 	toolResult: "The compaction runs after this step. Then continue the task with the summary and the recent messages.",
-	errorTooSmall: "compact_context did not run: the context has {tokens} tokens. A compaction is useful only above {minimum} tokens.",
-	errorRecentCompaction: "compact_context did not run: pi compacted the context a short time ago.",
-	errorAlreadyPlanned: "compact_context did not run: this step already has a planned compaction.",
-	errorNotAvailable: "compact_context did not run: {reason}. pi compacts automatically at {threshold} tokens.",
-	errorNoThreshold: "compact_context did not run: {reason}.",
+	errorTooSmall: "compact_context did not run: the context has {tokens} tokens. A compaction is useful only above {minimum} tokens. (SC_TOOL_TOO_SMALL)",
+	errorRecentCompaction: "compact_context did not run: pi compacted the context a short time ago. (SC_TOOL_RECENT)",
+	errorAlreadyPlanned: "compact_context did not run: this step already has a planned compaction. (SC_TOOL_PLANNED)",
+	errorNotAvailable: "compact_context did not run: {reason}. pi compacts automatically at {threshold} tokens. (SC_TOOL_NOT_AVAILABLE)",
+	errorNoThreshold: "compact_context did not run: {reason}. (SC_TOOL_NO_THRESHOLD)",
 	reasonModel: "pi cannot measure the context for this model",
 	reasonOff: "automatic compaction is off in the settings",
 	reasonSettings: "the compaction settings did not load",
 	reasonLoad: "the compaction function of pi did not load",
-	nothingToCompact: "compact_context did not run: there is nothing to compact.",
-	failure: "compact_context failed: {error}. The context did not change. pi compacts automatically at {threshold} tokens.",
+	nothingToCompact: "compact_context did not run: there is nothing to compact. (SC_TOOL_NOTHING)",
+	failure: "compact_context failed: {error}. The context did not change. pi compacts automatically at {threshold} tokens. (SC_TOOL_FAILED)",
 	notes: Object.freeze([
 		"Context note: the context has {tokens} tokens, {percent}% of the window. pi compacts automatically at {threshold} tokens. Do not compact only because of this note. If a task is done and you do not need its details, you can call compact_context.",
 		"Context note: the context has {tokens} tokens, {percent}% of the window. pi compacts automatically at {threshold} tokens. At the next natural break, decide whether to call compact_context. A natural break is the end of a task or of a step.",
@@ -83,7 +84,7 @@ export const TRIGGER_FALLBACK: Readonly<TriggerTexts> = Object.freeze({
  */
 export function loadTriggerTexts(pkgDir: string): { texts: TriggerTexts; error?: string } {
 	const file = join(pkgDir, "policy/trigger-texts.json");
-	const fail = (reason: string) => ({ texts: TRIGGER_FALLBACK, error: `${file}: ${reason}. The built-in texts apply.` });
+	const fail = (reason: string) => ({ texts: TRIGGER_FALLBACK, error: scText("SC_TEXT_FILE", `${file}: ${reason}.`, CODES.SC_TEXT_FILE.fix) });
 	if (!existsSync(file)) return fail("the file is missing");
 	let raw: unknown;
 	try {

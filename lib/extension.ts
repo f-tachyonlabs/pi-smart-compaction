@@ -1,5 +1,6 @@
 // The extension logic of pi-smart-compaction. The entry file (extensions/smart-compaction.ts) gives the pi functions
 // as dependencies, so that bun can test this file without pi.
+import { CODES, scText } from "./codes.ts";
 import { USAGE, runCommand } from "./command.ts";
 import {
 	type EffectiveCompaction,
@@ -65,7 +66,7 @@ export function register(pi: any, deps: Deps): ExtensionState {
 				return result.payload;
 			} catch (err) {
 				state.reasoning.unchanged.error = (state.reasoning.unchanged.error ?? 0) + 1;
-				warnOnce(ctx, "reasoning", `${PACKAGE_ID}: the reasoning removal failed: ${errorText(err)}. pi sent the request unchanged.`);
+				warnOnce(ctx, "reasoning", scText("SC_REASONING_FAILED", `the reasoning removal failed: ${errorText(err)}.`, CODES.SC_REASONING_FAILED.fix));
 				return undefined;
 			}
 		});
@@ -102,7 +103,9 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			// The retry callbacks of pi compact(). pi shows a retry of its own summary; this note does the same for the package summary.
 			{
 				onRetryScheduled: (attempt: number, maxAttempts: number, delayMs: number, errorMessage: string) => {
-					if (ctx.hasUI) ctx.ui.notify(`${PACKAGE_ID}: summary attempt ${attempt} of ${maxAttempts} failed (${errorText(errorMessage)}). pi tries again in ${Math.round(delayMs / 1000)} s.`, "warning");
+					if (!ctx.hasUI) return;
+					const what = `summary attempt ${attempt} of ${maxAttempts} failed (${errorText(errorMessage)}). pi tries again in ${Math.round(delayMs / 1000)} s.`;
+					ctx.ui.notify(scText("SC_SUMMARY_RETRY", what, CODES.SC_SUMMARY_RETRY.fix), "warning");
 				},
 			},
 		);
@@ -153,7 +156,8 @@ export function register(pi: any, deps: Deps): ExtensionState {
 			return { compaction: await summarize(ctx, event.preparation, event.branchEntries ?? [], event.customInstructions, event.signal) };
 		} catch (err) {
 			if (event.signal?.aborted) return;
-			if (ctx.hasUI) ctx.ui.notify(`${PACKAGE_ID}: the summary failed: ${errorText(err)}. pi now tries its default summary.`, "warning");
+			const what = `the summary failed: ${errorText(err)}. pi now tries its default summary.`;
+			if (ctx.hasUI) ctx.ui.notify(scText("SC_SUMMARY_FAILED", what, CODES.SC_SUMMARY_FAILED.fix), "warning");
 		}
 	});
 
@@ -181,7 +185,7 @@ export function register(pi: any, deps: Deps): ExtensionState {
 		try {
 			effective = settingsFor(ctx).getCompactionSettings(model);
 		} catch (err) {
-			ctx.ui.notify(`${PACKAGE_ID}: the compaction settings do not load: ${(err as Error).message}`, "warning");
+			ctx.ui.notify(scText("SC_SETTINGS_LOAD", `the compaction settings do not load: ${(err as Error).message}`, CODES.SC_SETTINGS_LOAD.fix), "warning");
 			return;
 		}
 		const promptTokens = Math.round((ctx.getSystemPrompt?.() ?? "").length / 4);

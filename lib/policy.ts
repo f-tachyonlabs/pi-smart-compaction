@@ -2,6 +2,7 @@
 // Pure functions. Only loadPolicy reads a file.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CODES, scText } from "./codes.ts";
 
 export interface Policy {
 	/** The threshold for a window where ceilingPercent gives less, but not above maxPercent of the window. Also the largest base of the summary word limit. */
@@ -89,7 +90,10 @@ const PERCENT_KEYS = ["ceilingPercent", "maxPercent"] as const;
 /** Read <pkgDir>/config.json. A missing file gives the defaults. A bad file gives the defaults and an error. */
 export function loadPolicy(pkgDir: string): { policy: Policy; error?: string } {
 	const file = join(pkgDir, "config.json");
-	const fail = (reason: string) => ({ policy: { ...DEFAULT_POLICY }, error: `${file}: ${reason} The built-in policy applies.` });
+	const fail = (reason: string) => ({
+		policy: { ...DEFAULT_POLICY },
+		error: scText("SC_POLICY_FILE", `${file}: ${reason}`, CODES.SC_POLICY_FILE.fix.replace("{file}", file)),
+	});
 	if (!existsSync(file)) return { policy: { ...DEFAULT_POLICY } };
 	let raw: unknown;
 	try {
@@ -293,18 +297,24 @@ export function policyWarnings(
 	systemPromptTokens: number,
 	p: Policy = DEFAULT_POLICY,
 ): string[] {
-	if (!eff.enabled) return ["Automatic compaction is off in the settings. The smart-compaction policy needs it on."];
+	if (!eff.enabled) {
+		return [scText("SC_COMPACTION_OFF", "Automatic compaction is off in the settings. The smart-compaction policy needs it on.", CODES.SC_COMPACTION_OFF.fix)];
+	}
 	const wanted = modelValues(window, p);
 	const start = compactionStart(window, eff.reserveTokens);
 	const warnings: string[] = [];
 	if (start !== wanted.threshold) {
 		warnings.push(
-			`Compaction for ${key} starts at ${fmt(start)} tokens. The smart-compaction policy is ${fmt(wanted.threshold)}. Run /smart-compaction apply. If a trusted project sets this value, change the value there.`,
+			scText("SC_DRIFT", `Compaction for ${key} starts at ${fmt(start)} tokens. The smart-compaction policy is ${fmt(wanted.threshold)}.`, CODES.SC_DRIFT.fix),
 		);
 	}
 	if (wanted.threshold < systemPromptTokens + eff.keepRecentTokens + 8_192) {
 		warnings.push(
-			`${key} has a ${fmt(window)}-token window. The system prompt uses about ${fmt(systemPromptTokens)} tokens. Compaction cannot keep the context below ${fmt(wanted.threshold)} tokens. Use a model with a larger window.`,
+			scText(
+				"SC_WINDOW_SMALL",
+				`${key} has a ${fmt(window)}-token window. The system prompt uses about ${fmt(systemPromptTokens)} tokens. Compaction cannot keep the context below ${fmt(wanted.threshold)} tokens.`,
+				CODES.SC_WINDOW_SMALL.fix,
+			),
 		);
 	}
 	return warnings;

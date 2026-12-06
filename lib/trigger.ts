@@ -12,6 +12,7 @@ import {
 	prefixCheck,
 	replyText,
 } from "./cached-summary.ts";
+import { CODES, scText } from "./codes.ts";
 import type { PrepareCompaction } from "./pi-internal.ts";
 import {
 	CACHED_SUMMARY_MIN_SHARE,
@@ -321,7 +322,7 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 						const percent = Math.floor(share * 100);
 						if (ctx.hasUI) {
 							ctx.ui.notify(
-								`smart-compaction: the cached summary read only ${percent}% of its input from the cache. compact_context uses the pi summary for the rest of this session.`,
+								scText("SC_CACHED_LOW_SHARE", `the cached summary read only ${percent}% of its input from the cache.`, CODES.SC_CACHED_LOW_SHARE.fix),
 								"warning",
 							);
 						}
@@ -444,7 +445,7 @@ export function registerTrigger(pi: any, options: TriggerOptions): void {
 		try {
 			return addNote(event, ctx);
 		} catch (err) {
-			warnOnce(ctx, "notes", `smart-compaction: a context note failed: ${errorText(err)}.`);
+			warnOnce(ctx, "notes", scText("SC_NOTE_FAILED", `a context note failed: ${errorText(err)}.`, CODES.SC_NOTE_FAILED.fix));
 			return;
 		}
 	});
