@@ -36,9 +36,9 @@ The threshold is the only part that changes a file. Run:
 
 1. The command computes the policy values (`reserveTokens` and `keepRecentTokens`) for each model of the pi model list.
 2. It shows a dialog with the threshold of the current model before and after, the counts of new, changed, and removed values, and the first 20 values that change. The full list goes to `<agent dir>/backups/settings.json.smart-compaction-changes-<time>.txt`.
-3. If you select Yes, it writes `settings.json` with a backup (`<agent dir>/backups/settings.json.<time>.smart-compaction`), and records the change in `<agent dir>/smart-compaction-state.json`. Then the session reloads.
+3. If you select Yes, it writes `settings.json` with a backup (`<agent dir>/backups/settings.json.<time>.smart-compaction`), and records the change in `<agent dir>/smart-compaction-state.json`. Then the session reloads, and the result shows after the reload.
 
-Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`), so a write of pi at the same time cannot get lost.
+Other keys of `settings.json` do not change. The command does not add `compaction.enabled`. It takes the lock of pi (`settings.json.lock`) and reads the file again under the lock, so the two writes do not overlap. If the file changed after the dialog, the command stops and changes nothing.
 
 In print mode (`pi -p`), there is no dialog. The command prints the changes and stops. Run `/smart-compaction apply --yes` to write them.
 
@@ -46,7 +46,7 @@ The `<agent dir>` is `~/.pi/agent`, or the folder of `PI_CODING_AGENT_DIR`. If y
 
 A model that you add later has no policy values. The status then tells you to run `apply` again.
 
-To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps. It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
+To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps (the first 20 in the dialog; the change file has all of them). It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
 
 ## What you'll see
 
@@ -158,7 +158,7 @@ A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package va
 
 **Reasoning removal.** For each Anthropic request with adaptive thinking, the package removes the `thinking` and `redacted_thinking` blocks of all assistant messages before the last one. It puts a copy of the cache marker of pi on the last user message before the last answer, so the next request still reads the cache. The session file keeps all reasoning. The model loses its older reasoning, but the text, the tool calls, and the tool results stay. If the edit cannot be safe (for example, at the limit of 4 cache markers), the request goes out unchanged.
 
-Each compaction entry that the package writes has `details.smartCompaction` (`version` and `style`). A cached summary also has `details.summarySource: "cache"`. `pi-compaction-measure` uses these keys.
+Each compaction entry that the package writes has `details.smartCompaction` (`version`, and `style` when the summary instructions are on). A cached summary also has `details.summarySource: "cache"`. `pi-compaction-measure` uses these keys.
 
 ## Results
 
@@ -223,6 +223,7 @@ Each warning and each stop of the package ends with a code. The last line gives 
 | SC_NEEDS_YES | The command has no UI for the confirmation, and --yes is missing. | Run /smart-compaction <sub> --yes to write these changes. |
 | SC_NO_STATE | reset found no earlier apply. | No action needed: apply did not change this agent directory. |
 | SC_STATE_FILE | smart-compaction-state.json is not valid. apply and reset stop until you fix it. | Fix <file>, or delete it. The backups folder next to settings.json keeps each earlier settings.json. |
+| SC_STATE_WRITE | apply wrote settings.json, but the write of smart-compaction-state.json failed. reset cannot undo this apply. | To undo this apply, copy the backup back to settings.json. Then check the permissions of the agent folder. |
 | SC_POLICY_FILE | config.json or smart-compaction.json is not valid. The message tells which values apply until you fix the file. | Fix <file>. |
 | SC_SWITCH_VALUE | A switch has an unknown value. The package ignores the value: the next source (the file, then the default) applies. | Use one of: <values>. |
 | SC_TEXT_FILE | A text file of the package is missing or not valid. | Install the package again. The built-in text applies. |
@@ -287,6 +288,7 @@ pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What ch
 These files stay in the agent folder. You can delete them:
 
 - `smart-compaction.json` (your switches and policy keys, if you made the file).
+- `smart-compaction-state.json` (the record of `apply`; `reset` deletes it).
 - `backups/settings.json.*.smart-compaction` (the backups of `apply` and `reset`).
 - `backups/settings.json.smart-compaction-changes-*.txt` (the change lists).
 

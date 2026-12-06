@@ -29,7 +29,7 @@ import {
 	writeSettingsChecked,
 } from "./settings-file.ts";
 import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
-import { type OptInState, deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
+import { type OptInState, STATE_FILE, deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
 import { type SwitchName, switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
@@ -101,12 +101,22 @@ async function confirmAndWrite(
 	args: string[],
 	ctx: any,
 	deps: Deps,
-	plan: { path: string; expected: unknown; next: Record<string, unknown>; changes: Change[]; head: string[]; title: string; existed: boolean },
-): Promise<{ lines: string[]; written: boolean }> {
+	plan: {
+		path: string;
+		expected: unknown;
+		next: Record<string, unknown>;
+		changes: Change[];
+		head: string[];
+		/** Lines for the change file only, before the change lines. */
+		fileHead?: string[];
+		title: string;
+		existed: boolean;
+	},
+): Promise<{ lines: string[]; written: boolean; backup?: string }> {
 	const now = deps.now?.() ?? new Date();
 	const backupDir = join(deps.getAgentDir(), "backups");
 	const all = changeLines(plan.changes);
-	const changeFile = writeChangeFile(backupDir, "settings.json", all, now);
+	const changeFile = writeChangeFile(backupDir, "settings.json", [...(plan.fileHead ?? []), ...all], now);
 	if (ctx.hasUI) {
 		const yes = await ctx.ui.confirm(plan.title, dialogText(plan.head, plan.changes, changeFile));
 		if (!yes) return { lines: ["Nothing changed."], written: false };
@@ -120,25 +130,87 @@ async function confirmAndWrite(
 	}
 	const { backup } = writeSettingsChecked(plan.path, plan.expected, plan.next, backupDir, now);
 	const backupText = backup ?? (plan.existed ? "none" : "none (settings.json did not exist)");
-	return { lines: [`Changed: ${fmt(plan.changes.length)} values. Backup: ${backupText}. Change list: ${changeFile}.`], written: true };
+	return { lines: [`Changed: ${fmt(plan.changes.length)} values. Backup: ${backupText}. Change list: ${changeFile}.`], written: true, ...(backup && { backup }) };
+}
+
+/** The result of apply or reset: the lines, the report level, and true when the session must reload. */
+interface Outcome {
+	lines: string[];
+	level?: "info" | "warning";
+	reload?: boolean;
 }
 
 /**
- * Run apply or reset, and report the lines as info. An ScError stops the command before the write of settings.json (or the
- * write itself fails), so it gives a warning report with its message and "Nothing changed.". Other errors go to pi.
+ * The hand-off of a report across a reload. After await ctx.reload(), pi makes the old ctx stale: each getter throws.
+ * Thus the old command frame puts a hand-off object on globalThis before the reload. The session_start handler of the new
+ * instance of the package (takeReloadHandoff) gives it a show function that uses the new ctx.
  */
-async function guarded(ctx: any, deps: Deps, run: () => Promise<string[]>): Promise<string[]> {
+const HANDOFF = Symbol.for("pi-smart-compaction:reload-handoff");
+interface Handoff {
+	agentDir: string;
+	show?: (lines: string[], level: "info" | "warning") => void;
+}
+
+/** For the session_start handler of a new instance: take the open hand-off of this agent directory, if there is one. */
+export function takeReloadHandoff(event: any, ctx: any, deps: Deps): void {
+	if (event?.reason !== "reload") return;
+	const handoff = (globalThis as any)[HANDOFF] as Handoff | undefined;
+	if (!handoff || handoff.show || handoff.agentDir !== deps.getAgentDir()) return;
+	handoff.show = (lines, level) => report(ctx, deps, lines, level);
+}
+
+/**
+ * Reload the session, then report the lines with the ctx of the new instance. Do not use ctx after the reload: pi makes it
+ * stale. The report comes after the reload, so that the status line of pi ("Reloaded ...") does not replace it.
+ * If no new instance took the hand-off (a host without a reload, or a reload that failed), try the old ctx.
+ */
+async function reloadAndReport(ctx: any, deps: Deps, lines: string[], level: "info" | "warning"): Promise<string[]> {
+	const handoff: Handoff = { agentDir: deps.getAgentDir() };
+	(globalThis as any)[HANDOFF] = handoff;
+	let failure: unknown;
 	try {
-		const lines = await run();
-		report(ctx, deps, lines, "info");
-		return lines;
+		await ctx.reload?.();
+	} catch (err) {
+		failure = err;
+	}
+	if ((globalThis as any)[HANDOFF] === handoff) delete (globalThis as any)[HANDOFF];
+	if (handoff.show) {
+		const shown = [...lines, "The session reloaded."];
+		handoff.show(shown, level);
+		if (failure !== undefined) throw failure;
+		return shown;
+	}
+	const shown = [...lines, "Run /reload to use the new values."];
+	try {
+		report(ctx, deps, shown, level);
+	} catch {
+		// The reload made ctx stale, and no new instance can show the lines. pi shows its own reload messages.
+	}
+	if (failure !== undefined) throw failure;
+	return shown;
+}
+
+/**
+ * Run apply or reset, and report the lines. An ScError stops the command before the write of settings.json (or the
+ * write itself fails), so it gives a warning report with its message and "Nothing changed.". Other errors go to pi.
+ * After a reload, the report uses the ctx of the new instance (reloadAndReport).
+ */
+async function guarded(ctx: any, deps: Deps, run: () => Promise<Outcome>): Promise<string[]> {
+	let outcome: Outcome;
+	try {
+		outcome = await run();
 	} catch (err) {
 		if (!(err instanceof ScError)) throw err;
-		const lines = [err.message, "Nothing changed."];
-		report(ctx, deps, lines, "warning");
-		return lines;
+		outcome = { lines: [err.message, "Nothing changed."], level: "warning" };
 	}
+	const level = outcome.level ?? "info";
+	if (outcome.reload) return reloadAndReport(ctx, deps, outcome.lines, level);
+	report(ctx, deps, outcome.lines, level);
+	return outcome.lines;
 }
+
+/** At most DIALOG_LINES of the lines, then "and N more." when there are more. */
+const capped = (lines: string[]) => (lines.length > DIALOG_LINES ? [...lines.slice(0, DIALOG_LINES), `and ${fmt(lines.length - DIALOG_LINES)} more.`] : lines);
 
 /** The threshold line of the current model, before and after. */
 function thresholdLine(ctx: any, before: unknown, after: Record<string, unknown>): string[] {
@@ -178,7 +250,7 @@ export async function runApply(args: string[], ctx: any, deps: Deps, state: Exte
 			});
 		if (changes.length === 0) {
 			record([]);
-			return ["Up to date: settings.json already has the policy values."];
+			return { lines: ["Up to date: settings.json already has the policy values."] };
 		}
 		const result = await confirmAndWrite("apply", args, ctx, deps, {
 			path,
@@ -189,11 +261,20 @@ export async function runApply(args: string[], ctx: any, deps: Deps, state: Exte
 			title: "Apply the smart-compaction threshold?",
 			existed,
 		});
-		if (!result.written) return result.lines;
-		record(changes);
-		if (!ctx.hasUI) return result.lines;
-		await ctx.reload?.();
-		return [...result.lines, "This session reloads now."];
+		if (!result.written) return { lines: result.lines };
+		// settings.json has the new values now. A failure of the state file must not hide that: report it, and reload.
+		const lines = [...result.lines];
+		let level: "info" | "warning" = "info";
+		try {
+			record(changes);
+		} catch (err) {
+			const file = join(agentDir, STATE_FILE);
+			const backup = result.backup ? `Backup: ${result.backup}.` : "settings.json did not exist before this apply.";
+			const what = `the write of ${file} failed: ${(err as Error).message}. settings.json has the new values, but reset cannot undo this apply. ${backup}`;
+			lines.push(scText("SC_STATE_WRITE", what, CODES.SC_STATE_WRITE.fix));
+			level = "warning";
+		}
+		return { lines, level, reload: ctx.hasUI };
 	});
 }
 
@@ -206,24 +287,28 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 		const agentDir = deps.getAgentDir();
 		const stateFile = readStateChecked(agentDir);
 		if (stateFile.error) throw stateFile.error;
-		if (!stateFile.state) return [scText("SC_NO_STATE", "reset found no earlier apply in this agent directory.", CODES.SC_NO_STATE.fix)];
+		if (!stateFile.state) return { lines: [scText("SC_NO_STATE", "reset found no earlier apply in this agent directory.", CODES.SC_NO_STATE.fix)] };
 		const path = join(agentDir, "settings.json");
 		const existed = existsSync(path);
 		const settings = readSettings(path);
 		const current = (settings.compaction ?? {}) as Record<string, any>;
-		const valueNow = (c: Change): number | null => {
+		const valueNow = (c: Change): unknown => {
 			const entry = c.model === null ? current : current.modelOverrides?.[c.model];
 			return entry && typeof entry === "object" && c.field in entry ? entry[c.field] : null;
 		};
 		const back: Change[] = [];
 		const skipped: string[] = [];
 		for (const c of stateFile.state.changes) {
-			if (valueNow(c) === c.new) back.push({ ...c, old: c.new, new: c.old });
+			if (jsonEqual(valueNow(c), c.new)) back.push({ ...c, old: c.new, new: c.old });
 			else skipped.push(`Skipped (changed after apply): ${changeLines([c])[0]}`);
 		}
 		if (back.length === 0) {
+			// The state file goes away. Thus a long list of skipped values goes to a change file first.
+			const listed = skipped.length > DIALOG_LINES ? [`Full list: ${writeChangeFile(join(agentDir, "backups"), "settings.json", skipped, deps.now?.() ?? new Date())}`] : [];
 			deleteState(agentDir);
-			return [...skipped, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."];
+			return {
+				lines: [...capped(skipped), ...listed, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."],
+			};
 		}
 		const next = applyChanges(settings.compaction, back);
 		const result = await confirmAndWrite("reset", args, ctx, deps, {
@@ -231,16 +316,14 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 			expected: settings.compaction,
 			next,
 			changes: back,
-			head: [...skipped, ...thresholdLine(ctx, settings.compaction, next)],
+			head: [...capped(skipped), ...thresholdLine(ctx, settings.compaction, next)],
+			fileHead: skipped,
 			title: "Reset the smart-compaction threshold?",
 			existed,
 		});
-		if (!result.written) return result.lines;
+		if (!result.written) return { lines: result.lines };
 		deleteState(agentDir);
-		const lines = [...skipped, ...result.lines];
-		if (!ctx.hasUI) return lines;
-		await ctx.reload?.();
-		return [...lines, "This session reloads now."];
+		return { lines: [...capped(skipped), ...result.lines], reload: ctx.hasUI };
 	});
 }
 

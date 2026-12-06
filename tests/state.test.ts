@@ -57,6 +57,13 @@ describe("the state file", () => {
 		}
 	});
 
+	test("an old value that is not a number (for example \"16k\") is valid: apply and reset do not stop on it", () => {
+		const d = tmpDir();
+		const odd: OptInState = { ...sample, changes: [{ model: null, field: "reserveTokens", old: "16k" as any, new: 32_769 }, { model: "a/b", field: "keepRecentTokens", old: { x: 1 } as any, new: null }] };
+		writeState(d, odd);
+		expect(readState(d)).toEqual({ state: odd });
+	});
+
 	test("deleteState removes the file, and a missing file is not an error", () => {
 		const d = tmpDir();
 		writeState(d, sample);

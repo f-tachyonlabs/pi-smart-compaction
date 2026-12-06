@@ -5,7 +5,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { CODES, ScError } from "./codes.ts";
 import type { Policy } from "./policy.ts";
-import type { Change } from "./settings-file.ts";
+import { type Change, jsonEqual } from "./settings-file.ts";
 
 export const STATE_FILE = "smart-compaction-state.json";
 
@@ -21,7 +21,8 @@ export interface OptInState {
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const isValue = (value: unknown) => value === null || typeof value === "number";
+// A value is any JSON value. apply writes numbers, but the old value can be any value that the user had (for example "16k").
+const isValue = (value: unknown) => value !== undefined;
 const isChange = (value: unknown): value is Change =>
 	isObject(value) &&
 	(value.model === null || typeof value.model === "string") &&
@@ -79,5 +80,5 @@ export function mergeStateChanges(previous: readonly Change[], next: readonly Ch
 		const earlier = merged.get(id(c));
 		merged.set(id(c), earlier ? { ...earlier, new: c.new } : { ...c });
 	}
-	return [...merged.values()].filter((c) => c.old !== c.new);
+	return [...merged.values()].filter((c) => !jsonEqual(c.old, c.new));
 }

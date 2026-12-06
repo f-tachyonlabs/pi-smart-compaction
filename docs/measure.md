@@ -2,7 +2,7 @@
 
 `pi-compaction-measure` reads pi session files and shows the compactions in them: who wrote the summary, the size before and after, the cost, and how often the model read a file again after the compaction removed it.
 
-The tool reads local files only. It makes no network request, and it prints no summary text. File paths show only in the `--json` output.
+The tool reads local files only. It makes no network request, and it prints no summary text. The `--json` output has the path of each session file. The table shows only the folder that the run read (with `~` for the home folder), and the messages on stderr name only the files and folders that they are about.
 
 ## Install
 
@@ -30,7 +30,7 @@ pi-compaction-measure [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH..
 
 Without a path, the tool reads `PI_CODING_AGENT_SESSION_DIR`. If that variable is not set, it reads the `sessions` folder of the pi agent folder (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). If the `settings.json` of the agent folder sets `sessionDir` to another folder, the tool gives a warning (`SC_MEASURE_SESSION_DIR`) with the command for that folder.
 
-A line that is not valid JSON (for example, the last line of a session that pi writes now) is skipped. The tool tells the count of skipped lines for each file on stderr.
+A line that is not valid JSON (for example, the last line of a session that pi writes now, or a line that is not valid UTF-8) is skipped. The tool tells the count of skipped lines for each file on stderr. A file that the tool cannot read is skipped with a message on stderr.
 
 ## Groups
 
@@ -43,7 +43,7 @@ Each compaction goes into one group. The first rule that applies gives the group
 | `package summary, compact_context` | The last assistant message before the compaction has a `compact_context` call with a result that is not an error. |
 | `package summary, threshold` | All other compactions: the package wrote the summary at the threshold of pi. |
 
-When the compaction has the marker `details.smartCompaction.style`, the group name ends with `, plain` or `, ste`.
+When the compaction has the marker `details.smartCompaction.style`, the group name ends with `, plain` or `, ste`. The package writes no style when its summary switch is off, because pi then writes its default summary.
 
 The tool also counts the data of `global-defaults`, an earlier private version of this package.
 
@@ -106,4 +106,4 @@ Each item of `compactionsDetail`:
 | Code | Meaning |
 |---|---|
 | 0 | Success, also with 0 compactions. |
-| 2 | A bad option or date, or no session files (`SC_MEASURE_NO_SESSIONS`). |
+| 2 | A bad option or date, no session files, or no session file that the tool can read (`SC_MEASURE_NO_SESSIONS`). |

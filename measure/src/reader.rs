@@ -408,19 +408,27 @@ fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
 }
 
 /// Read a session file. The result is the records of the valid lines and the count of the lines that are not valid JSON.
-/// Empty lines are not counted.
+/// A line that is not valid UTF-8 is not valid JSON, so it is skipped and counted too. Empty lines are not counted.
 pub fn read_session(path: &Path) -> io::Result<(Vec<Rec>, usize)> {
-    let reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::new(File::open(path)?);
     let mut recs = Vec::new();
     let mut skipped = 0;
     let mut compact_calls = HashSet::new();
-    for line in reader.lines() {
-        let line = line?;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            skipped += 1;
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
         // Each field of RawEntry accepts any JSON value, so the parse fails only for a line that is not a JSON object.
-        match serde_json::from_str::<RawEntry>(&line) {
+        match serde_json::from_str::<RawEntry>(line) {
             Ok(raw) => recs.push(rec_of(raw, &mut compact_calls)),
             Err(_) => skipped += 1,
         }

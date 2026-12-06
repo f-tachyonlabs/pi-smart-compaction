@@ -100,8 +100,8 @@ export interface CachedSummaryState {
 export interface Marker {
 	/** The version of the package. */
 	version: string;
-	/** The summary style. */
-	style: "plain" | "ste";
+	/** The summary style. Absent when the summary switch is off: pi wrote its default summary. */
+	style?: "plain" | "ste";
 }
 
 /** A virtual model routes to a physical model first. pi marks it with api "pi-virtual". */

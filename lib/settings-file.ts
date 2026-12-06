@@ -10,13 +10,15 @@ const FIELDS: readonly ChangeField[] = ["reserveTokens", "keepRecentTokens"];
 
 /**
  * One change of one field. model null means the top-level field of the compaction object.
- * A null value means that the field is absent.
+ * A null value means that the field is absent. apply writes numbers. An old value is the value that the user had, which can
+ * be any JSON value (pi ignores a value that is not a number, but reset puts it back as it was).
  */
+export type ChangeValue = unknown;
 export interface Change {
 	model: string | null;
 	field: ChangeField;
-	old: number | null;
-	new: number | null;
+	old: ChangeValue;
+	new: ChangeValue;
 }
 
 type Json = Record<string, unknown>;
@@ -52,9 +54,9 @@ export function parseSettings(text: string, path = "settings.json"): Json {
 }
 
 /** The value of a field as a change value: absent is null. */
-const fieldValue = (entry: unknown, field: ChangeField): number | null => {
+const fieldValue = (entry: unknown, field: ChangeField): ChangeValue => {
 	if (!isObject(entry) || !(field in entry)) return null;
-	return entry[field] as number;
+	return entry[field];
 };
 
 /**
@@ -70,8 +72,8 @@ export function mergeCompaction(current: unknown, block: CompactionBlock, regist
 	const base = isObject(current) ? current : {};
 	const overrides = isObject(base.modelOverrides) ? base.modelOverrides : {};
 	const changes: Change[] = [];
-	const add = (model: string | null, field: ChangeField, old: number | null, next: number | null) => {
-		if (old !== next) changes.push({ model, field, old, new: next });
+	const add = (model: string | null, field: ChangeField, old: ChangeValue, next: number | null) => {
+		if (!jsonEqual(old, next)) changes.push({ model, field, old, new: next });
 	};
 	for (const field of FIELDS) add(null, field, fieldValue(base, field), block[field]);
 	const keys = [...new Set([...Object.keys(block.modelOverrides), ...registryKeys])].sort();
@@ -116,7 +118,7 @@ export function applyChanges(current: unknown, changes: readonly Change[]): Json
 
 /** One line for each change: "<model or (all models)> <field>: <old or absent> → <new or absent>". */
 export function changeLines(changes: readonly Change[]): string[] {
-	const value = (n: number | null) => (n === null ? "absent" : typeof n === "number" ? fmt(n) : JSON.stringify(n));
+	const value = (n: ChangeValue) => (n === null ? "absent" : typeof n === "number" ? fmt(n) : JSON.stringify(n));
 	return changes.map((c) => `${c.model ?? "(all models)"} ${c.field}: ${value(c.old)} → ${value(c.new)}`);
 }
 

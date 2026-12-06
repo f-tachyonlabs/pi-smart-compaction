@@ -261,3 +261,52 @@ fn the_header_shows_the_home_folder_as_a_tilde() {
         )
     );
 }
+
+#[test]
+fn a_line_that_is_not_utf8_is_skipped_and_the_other_lines_count() {
+    let dir = temp("utf8");
+    let mut bytes = fs::read(fixtures().join("main.jsonl")).unwrap();
+    // A line with a byte that is not valid UTF-8, in the middle of the file.
+    let first = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    bytes.splice(
+        first..first,
+        b"{\"type\":\"x\",\"a\":\"\xff\"}\n".iter().copied(),
+    );
+    fs::write(dir.join("bad.jsonl"), &bytes).unwrap();
+    let good = run(
+        &["--json", &fixtures().join("main.jsonl").to_string_lossy()],
+        &[],
+    );
+    let bad = run(&["--json", &dir.join("bad.jsonl").to_string_lossy()], &[]);
+    assert_eq!(bad.status.code(), Some(0));
+    assert_eq!(
+        text(&bad.stderr),
+        "pi-compaction-measure: skipped 2 lines that are not valid JSON in bad.jsonl.\n"
+    );
+    let compactions = |out: &Output| {
+        let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        line["compactionsDetail"].as_array().unwrap().len()
+    };
+    assert_eq!(compactions(&bad), compactions(&good));
+    assert!(compactions(&good) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn when_no_file_can_be_read_the_exit_code_is_2() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("unreadable");
+    let file = dir.join("closed.jsonl");
+    fs::copy(fixtures().join("main.jsonl"), &file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // The root user can read the file in each case. Then this test has nothing to check.
+    if fs::File::open(&file).is_ok() {
+        return;
+    }
+    let out = run(&[&file.to_string_lossy()], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(err.contains("cannot read closed.jsonl"), "{err}");
+    assert!(err.contains("(SC_MEASURE_NO_SESSIONS)"), "{err}");
+    assert!(out.stdout.is_empty());
+}

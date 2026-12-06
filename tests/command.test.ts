@@ -439,7 +439,8 @@ describe("apply and reset", () => {
 		expect(state.changes).toContainEqual({ model: null, field: "reserveTokens", old: 16_384, new: 32_769 });
 		expect(reloads()).toBe(1);
 		expect(lines.join("\n")).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
-		expect(lines.at(-1)).toBe("This session reloads now.");
+		// This fake reload starts no new instance, so the old ctx shows the lines (see the tests of the stale ctx below).
+		expect(lines.at(-1)).toBe("Run /reload to use the new values.");
 		expect(notes.at(-1)?.[1]).toBe("info");
 	});
 
@@ -604,6 +605,61 @@ describe("apply and reset", () => {
 		expect(exitCodes).toEqual([]);
 	});
 
+	test("reset puts back an old value that is not a number", async () => {
+		const original = { ...OLD, compaction: { ...OLD.compaction, reserveTokens: "16k" } };
+		const dir = agentDir(JSON.stringify(original));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const ui = uiContext(dir);
+		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.confirms).toHaveLength(1);
+		expect(ui.confirms[0][1]).toContain('(all models) reserveTokens: 32,769 → "16k"');
+		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
+	});
+
+	/** settings.json after apply, with each value that apply wrote changed by hand: reset skips each one. */
+	function skippedSetup(models: any[]) {
+		const dir = agentDir(JSON.stringify(OLD));
+		return { dir, apply: () => runApply([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir)) };
+	}
+	const manyModels = Array.from({ length: 30 }, (_, i) => ({ provider: "p", id: `m${String(i).padStart(2, "0")}`, contextWindow: 1_000_000, api: "x", name: "x" }));
+
+	test("reset with 30 skipped values and two values to put back: at most 20 skipped lines, and the change file has each one", async () => {
+		const { dir, apply } = skippedSetup(manyModels);
+		await apply();
+		const after = readJson(settingsPath(dir));
+		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key] = { reserveTokens: 1, keepRecentTokens: 2 };
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const ui = uiContext(dir, { models: manyModels });
+		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		const message = ui.confirms[0][1];
+		expect(message.split("\n").filter((line: string) => line.startsWith("Skipped"))).toHaveLength(20);
+		expect(message).toContain("and 10 more.");
+		expect(lines.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(20);
+		// The change file of reset is the second one of the same second.
+		const changeFile = "settings.json.smart-compaction-changes-20261203-100000-2.txt";
+		expect(message).toContain(join(dir, "backups", changeFile));
+		const fileLines = readFileSync(join(dir, "backups", changeFile), "utf8").trim().split("\n");
+		expect(fileLines.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(30);
+	});
+
+	test("reset with 32 skipped values and nothing to put back: at most 20 skipped lines, the path of the full list, and no state file", async () => {
+		const { dir, apply } = skippedSetup(manyModels);
+		await apply();
+		const after = readJson(settingsPath(dir));
+		after.compaction = { reserveTokens: 7, keepRecentTokens: 8 };
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const ui = uiContext(dir, { models: manyModels });
+		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.confirms).toEqual([]);
+		expect(lines.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(20);
+		expect(lines).toContain("and 12 more.");
+		const full = lines.find((line: string) => line.startsWith("Full list: ")) as string;
+		expect(readFileSync(full.slice("Full list: ".length), "utf8").trim().split("\n")).toHaveLength(32);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
 	test("reset when no record applies: no write, and the state file goes away", async () => {
 		const dir = agentDir(JSON.stringify(OLD));
 		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
@@ -613,6 +669,78 @@ describe("apply and reset", () => {
 		expect(ui.confirms).toEqual([]);
 		expect(readJson(settingsPath(dir))).toEqual(OLD);
 		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	/**
+	 * A context with a UI whose reload() acts as pi does: the old ctx becomes stale (each getter throws), and a new instance of
+	 * the package gets session_start with reason "reload" and a new ctx. The result has the notes of the new ctx.
+	 */
+	function reloadingContext(dir: string, options: { answer?: boolean } = {}) {
+		const old = uiContext(dir, options);
+		let stale = false;
+		const after = uiContext(dir);
+		const ctx: any = new Proxy(old.ctx, {
+			get(target, name) {
+				if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+				return target[name];
+			},
+		});
+		old.ctx.reload = async () => {
+			stale = true;
+			const pi = fakePi();
+			register(pi, { ...deps(dir), env: {} });
+			await pi.emit("session_start", { type: "session_start", reason: "reload" }, after.ctx);
+		};
+		return { ctx, old, after };
+	}
+
+	for (const sub of ["apply", "reset"] as const) {
+		test(`${sub} with a UI: no use of the stale ctx after the reload; the new ctx shows the result`, async () => {
+			const dir = agentDir(JSON.stringify(OLD));
+			if (sub === "reset") await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+			const r = reloadingContext(dir);
+			const run = sub === "apply" ? runApply : runReset;
+			const lines = await run([], r.ctx, applyDeps(dir).d, stateFor(dir));
+			expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(sub === "apply" ? 32_769 : 16_384);
+			expect(r.old.notes).toEqual([]);
+			const shown = r.after.notes.filter(([text]) => text.includes("Changed: "));
+			expect(shown).toHaveLength(1);
+			expect(shown[0][1]).toBe("info");
+			expect(shown[0][0]).toEndWith("The session reloaded.");
+			expect(lines.at(-1)).toBe("The session reloaded.");
+		});
+	}
+
+	test("a reload that does not start a new instance (an SDK host without command actions): the old ctx shows the result", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const ui = uiContext(dir);
+		const lines = await runApply([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.reloads()).toBe(1);
+		expect(ui.notes).toHaveLength(1);
+		expect(ui.notes[0][0]).toContain("Changed: ");
+		expect(lines.at(-1)).toBe("Run /reload to use the new values.");
+	});
+
+	test("a failed write of the state file after the write of settings.json: SC_STATE_WRITE names the backup, and the session reloads", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		// A folder in place of the temporary file makes the write of the state file fail.
+		mkdirSync(join(dir, `.${STATE_FILE}.tmp-${process.pid}`));
+		const r = reloadingContext(dir);
+		const lines = await runApply([], r.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+		const text = lines.join("\n");
+		expect(text).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
+		expect(text).toContain("reset cannot undo this apply");
+		expect(text).toContain("(SC_STATE_WRITE)");
+		const shown = r.after.notes.filter(([note]) => note.includes("(SC_STATE_WRITE)"));
+		expect(shown.map(([, level]) => level)).toEqual(["warning"]);
+		const dir2 = agentDir(JSON.stringify(OLD));
+		const p = applyDeps(dir2);
+		mkdirSync(join(dir2, `.${STATE_FILE}.tmp-${process.pid}`));
+		await runApply(["--yes"], printContext(dir2).ctx, p.d, stateFor(dir2));
+		expect(p.err.join("")).toContain("(SC_STATE_WRITE)");
+		expect(p.exitCodes).toEqual([1]);
 	});
 
 	test("the command: apply and reset take --yes, and another argument gives the usage line", async () => {

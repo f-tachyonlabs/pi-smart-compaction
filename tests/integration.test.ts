@@ -2,7 +2,7 @@
 // The faux provider makes no network request and has no cost. The tests check the context notes, the compact_context tool,
 // and the compaction from end to end.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -297,5 +297,46 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		expect(run.requests[2]).toContain(inJson(notes[0].content));
 		expect(run.requests).toHaveLength(3);
 		expect(lastAssistantText(run.session.sessionManager.getEntries())).toBe("DONE");
+	}, 30_000);
+
+	test("apply and reset with a UI: the session reloads, the new instance shows the result, and pi reports no error", async () => {
+		const run = await startSession("reload", { reserveTokens: 16_384, keepRecentTokens: 20_000 }, {}, []);
+		const notes: Array<[string, string]> = [];
+		const errors: string[] = [];
+		const ui = {
+			notify: (message: string, type = "info") => notes.push([message, type]),
+			confirm: async () => true,
+		};
+		// The UI of pi has more methods. The package uses only notify, confirm, and setStatus here.
+		const uiContext = new Proxy(ui, { get: (target: any, name) => target[name] ?? (() => undefined) });
+		const session = run.session;
+		await session.bindExtensions({
+			uiContext,
+			mode: "interactive",
+			commandContextActions: {
+				waitForIdle: async () => {},
+				newSession: async () => ({ cancelled: true }),
+				fork: async () => ({ cancelled: true }),
+				navigateTree: async () => ({ cancelled: true }),
+				switchSession: async () => ({ cancelled: true }),
+				reload: async () => {
+					await session.reload();
+				},
+			},
+			onError: (error: any) => errors.push(error.error),
+		});
+		const dir = join(TMP, "reload", "agent");
+		const reserve = () => JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).compaction.reserveTokens;
+
+		await session.prompt("/smart-compaction apply");
+		expect(errors).toEqual([]);
+		expect(reserve()).not.toBe(16_384);
+		const applied = notes.filter(([text]) => text.startsWith("Changed: "));
+		expect(applied.map(([text, type]) => [text.split("\n").at(-1), type])).toEqual([["The session reloaded.", "info"]]);
+
+		await session.prompt("/smart-compaction reset");
+		expect(errors).toEqual([]);
+		expect(reserve()).toBe(16_384);
+		expect(notes.filter(([text]) => text.startsWith("Changed: "))).toHaveLength(2);
 	}, 30_000);
 });

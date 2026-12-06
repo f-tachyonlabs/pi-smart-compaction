@@ -1,14 +1,38 @@
 name: Release
 
+# A tag v* makes the GitHub release and uploads the archives of pi-compaction-measure.
+# A manual run (workflow_dispatch) is a dry run: it checks the CHANGELOG entry of the package.json version and builds each
+# archive, but it makes no release and uploads nothing.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: parse-changelog
+      - name: Check the CHANGELOG entry of the version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)"
+          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
+            echo "The tag ${GITHUB_REF#refs/tags/} does not match the package.json version $version." >&2
+            exit 1
+          fi
+          parse-changelog CHANGELOG.md "$version" > /dev/null
+          echo "CHANGELOG.md has an entry for $version."
+
   create:
+    needs: changelog
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -20,7 +44,9 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   upload:
-    needs: create
+    needs: [changelog, create]
+    # The upload runs after create on a tag. In a dry run, create is skipped, and the upload builds without an upload.
+    if: ${{ !cancelled() && needs.changelog.result == 'success' && (needs.create.result == 'success' || needs.create.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,4 +72,6 @@ jobs:
           manifest-path: measure/Cargo.toml
           target: ${{ matrix.target }}
           checksum: sha256
+          dry-run: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          dry-run-intended: ${{ !startsWith(github.ref, 'refs/tags/') }}
           token: ${{ secrets.GITHUB_TOKEN }}

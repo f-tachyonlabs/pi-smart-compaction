@@ -798,6 +798,13 @@ describe("tool", () => {
 		expect(calls[0][4]).toBe("KEEP-X");
 	});
 
+	test("PI_SMART_COMPACTION_SUMMARY=off: the marker of the tool compaction has no style (pi wrote its default summary)", async () => {
+		const { execute, size, step } = await toolSetup({ env: { [SUMMARY_ENV]: "off", PI_SMART_COMPACTION_STYLE: "ste" } });
+		size(200_000);
+		await execute();
+		expect((await step(200_000)).entries[0].details.smartCompaction).toEqual({ version: MARKER.version });
+	});
+
 	test("the STE style: the compaction entry of the tool has the ste marker", async () => {
 		const { execute, size, step } = await toolSetup({ env: { PI_SMART_COMPACTION_STYLE: "ste" } });
 		size(200_000);

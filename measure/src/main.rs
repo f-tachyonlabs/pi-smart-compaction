@@ -213,6 +213,7 @@ fn main() -> ExitCode {
 
     let mut stdout = io::stdout().lock();
     let mut sessions = Vec::new();
+    let mut unread = 0;
     for file in &files {
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
@@ -222,6 +223,7 @@ fn main() -> ExitCode {
             Ok(read) => read,
             Err(err) => {
                 stderr(format!("cannot read {name}: {err}."));
+                unread += 1;
                 continue;
             }
         };
@@ -251,6 +253,11 @@ fn main() -> ExitCode {
             }
         }
         sessions.push(compactions);
+    }
+    // No file could be read: the same result as no session files.
+    if unread == files.len() {
+        eprintln!("No session file could be read. Check the permissions of the files. (SC_MEASURE_NO_SESSIONS)");
+        return ExitCode::from(2);
     }
     if args.json {
         return ExitCode::SUCCESS;

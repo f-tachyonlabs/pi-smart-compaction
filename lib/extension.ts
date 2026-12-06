@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODES, scText } from "./codes.ts";
-import { USAGE, runCommand } from "./command.ts";
+import { USAGE, runCommand, takeReloadHandoff } from "./command.ts";
 import {
 	type EffectiveCompaction,
 	isValidWindow,
@@ -42,8 +42,9 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy);
 	const { switches, sources, policy } = user;
 	const texts = loadTexts(deps.pkgDir, switches.style);
-	const marker: Marker = { version: packageVersion(deps.pkgDir), style: switches.style };
 	const summaryOff = switches.summary === "off";
+	// With the summary switch off, pi writes its default summary. Thus the marker names no style.
+	const marker: Marker = summaryOff ? { version: packageVersion(deps.pkgDir) } : { version: packageVersion(deps.pkgDir), style: switches.style };
 	const reasoningKeep = switches.reasoning === "keep";
 	const reason = (name: Parameters<typeof switchReason>[2]) => switchReason(switches, sources, name);
 	const loadErrors = [...texts.errors, ...(loaded.error ? [loaded.error] : []), ...user.warnings];
@@ -93,6 +94,10 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		// The other extensions that may also change compaction. In passive mode, the warning already names the owner.
 		state.otherPackages = otherCompactionPackages(commands, tools, deps.entryPath).filter((name) => name !== owner);
 	});
+
+	// After /smart-compaction apply or reset, the old instance reloads the session and shows its result with the ctx of this
+	// instance. Also in passive mode: the command works in each mode.
+	realPi.on("session_start", (event: any, ctx: any) => takeReloadHandoff(event, ctx, deps));
 
 	// Remove the old reasoning from each Anthropic request. The reasoning switch "keep" turns it off.
 	if (!reasoningKeep) {
