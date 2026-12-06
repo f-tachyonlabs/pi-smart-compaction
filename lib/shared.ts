@@ -79,6 +79,8 @@ export interface ExtensionState {
 	cachedSummary?: CachedSummaryState;
 	/** The sources of other extensions that may also change compaction (lib/guard.ts). Each session_start sets it. */
 	otherPackages?: string[];
+	/** Set when another extension owns compact_context (lib/guard.ts). Then each handler of this package does nothing. */
+	passive?: { owner: string };
 }
 
 /** The state and the counts of the cached summary in this session. */

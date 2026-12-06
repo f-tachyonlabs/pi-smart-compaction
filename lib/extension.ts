@@ -11,7 +11,7 @@ import {
 	policyWarnings,
 	summaryWordLimit,
 } from "./policy.ts";
-import { otherCompactionPackages } from "./guard.ts";
+import { otherCompactionPackages, toolOwner } from "./guard.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
 import { type Deps, type ExtensionState, type Marker, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { carryFileLists, errorText, mergeInstructions, writeSummary } from "./summary.ts";
@@ -36,7 +36,7 @@ function packageVersion(pkgDir: string): string {
 }
 
 /** Register the handlers and the /smart-compaction command (lib/command.ts). */
-export function register(pi: any, deps: Deps): ExtensionState {
+export function register(realPi: any, deps: Deps): ExtensionState {
 	const loaded = loadPolicy(deps.pkgDir);
 	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy);
 	const { switches, sources, policy } = user;
@@ -54,6 +54,13 @@ export function register(pi: any, deps: Deps): ExtensionState {
 	/** The keys of the warnings that warnOnce showed in this session. */
 	const warnedKeys = new Set<string>();
 
+	/**
+	 * The pi API for the handlers of this package. Its on() wraps each handler: while the package is passive, the handler
+	 * returns undefined at once. The first session_start handler sets the passive state, so it uses realPi.on.
+	 */
+	const pi = Object.create(realPi);
+	pi.on = (event: string, handler: (...args: any[]) => any) => realPi.on(event, (...args: any[]) => (state.passive ? undefined : handler(...args)));
+
 	/** Show a warning one time in each session. The key names the warning. Without UI, show nothing. */
 	const warnOnce = (ctx: any, key: string, text: string) => {
 		if (!ctx?.hasUI || warnedKeys.has(key)) return;
@@ -62,16 +69,28 @@ export function register(pi: any, deps: Deps): ExtensionState {
 	};
 
 	// This handler comes first, so that a new session starts with new warnings and new counts.
-	pi.on("session_start", () => {
+	// The lists of pi are complete after the load of all extensions, so the guard runs here and not in register().
+	realPi.on("session_start", (_event: any, ctx: any) => {
 		warnedKeys.clear();
 		optIn = undefined;
 		state.reasoning = newReasoningCounts();
-		// The other extensions that may also change compaction. The lists of pi are complete after the load of all extensions.
+		let tools: any[] = [];
+		let commands: any[] = [];
 		try {
-			state.otherPackages = otherCompactionPackages(pi.getCommands?.() ?? [], pi.getAllTools?.() ?? [], deps.entryPath);
+			tools = realPi.getAllTools?.() ?? [];
+			commands = realPi.getCommands?.() ?? [];
 		} catch {
-			state.otherPackages = [];
+			// No lists: no guard and no hint.
 		}
+		// The conflict guard (D2). pi gives the first extension that registered compact_context.
+		const owner = toolOwner(tools, deps.entryPath);
+		state.passive = owner === undefined ? undefined : { owner };
+		if (owner !== undefined) {
+			const what = `another package owns compact_context: ${owner}. This package does nothing in this session.`;
+			warnOnce(ctx, "conflict", scText("SC_CONFLICT", what, CODES.SC_CONFLICT.fix));
+		}
+		// The other extensions that may also change compaction. In passive mode, the warning already names the owner.
+		state.otherPackages = otherCompactionPackages(commands, tools, deps.entryPath).filter((name) => name !== owner);
 	});
 
 	// Remove the old reasoning from each Anthropic request. The reasoning switch "keep" turns it off.

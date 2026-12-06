@@ -302,6 +302,9 @@ export function cachedSummaryStatusLine(state: ExtensionState): string {
 	return `Cached summary: on (anthropic models with a cache price only). This session: ${fmt(cs.cache)} from the cache, ${fmt(cs.fallback)} ${cs.fallback === 1 ? "fallback" : "fallbacks"} to the pi summary.${last}`;
 }
 
+/** The status line of passive mode. */
+const passiveLine = (deps: Deps, owner: string) => `${PACKAGE_ID} ${packageVersion(deps)}: passive (another package owns compact_context: ${owner}).`;
+
 /** The words of the parts that are on, for line 1 of the short status. */
 function partsOn(state: ExtensionState): string[] {
 	const s = state.switches;
@@ -318,6 +321,7 @@ function partsOn(state: ExtensionState): string[] {
  * packages that may also change compaction.
  */
 export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[] {
+	if (state.passive) return [passiveLine(deps, state.passive.owner), ...otherPackagesLines(state)];
 	const model = ctx.model;
 	const hasModel = model && isValidWindow(model.contextWindow);
 	const key = hasModel ? `${model.provider}/${model.id}` : "no model selected";
@@ -375,7 +379,7 @@ function optInLine(record: { state?: OptInState; error?: { message: string } }):
 export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[] {
 	const policy = state.policy;
 	const lines = [
-		`${PACKAGE_ID} ${packageVersion(deps)}`,
+		state.passive ? passiveLine(deps, state.passive.owner) : `${PACKAGE_ID} ${packageVersion(deps)}`,
 		switchesLine(state),
 		optInLine(readStateChecked(deps.getAgentDir())),
 		summaryStatusLine(state),

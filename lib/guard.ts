@@ -1,7 +1,9 @@
-// Other packages that can change compaction. pi runs the summary hook of each package, one after the other, and keeps only
-// the last result. Each hook still pays for its own summary. This file finds the likely other packages by name.
+// Other packages that can change compaction.
+// - The conflict guard (toolOwner): another extension that owns the compact_context tool makes this package passive.
+// - The hint (otherCompactionPackages): pi runs the summary hook of each package, one after the other, and keeps only the
+//   last result. Each hook still pays for its own summary. This finds the likely other packages by name.
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, win32 } from "node:path";
 
 /** The source of a command or a tool, as pi gives it in sourceInfo. */
 export interface SourceRef {
@@ -9,9 +11,21 @@ export interface SourceRef {
 	source: string;
 }
 
+/**
+ * The name of a source for the user. pi gives a package source such as "npm:x" or "git:github.com/a/b", or an origin word
+ * such as "cli", "local", or "auto" for a file that loads by path. An origin word (only lower-case letters) does not name the
+ * package, so the path names it.
+ */
+export function sourceLabel(info: SourceRef): string {
+	return info.source && !/^[a-z]+$/.test(info.source) ? info.source : info.path;
+}
+
 /** True when the two paths name the same file. A link counts as its target. On win32, the case of the letters is not important. */
 export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
-	if (platform === "win32") return resolve(a).toLowerCase() === resolve(b).toLowerCase();
+	if (platform === "win32") {
+		// path.win32 also accepts "/" as a separator. The case of the letters is not important on Windows.
+		return win32.resolve(a).toLowerCase() === win32.resolve(b).toLowerCase();
+	}
 	const real = (p: string) => {
 		try {
 			return realpathSync(p);
@@ -36,9 +50,26 @@ export function otherCompactionPackages(
 	const check = (name: string, info: SourceRef | undefined) => {
 		if (!info || typeof info.source !== "string" || typeof info.path !== "string") return;
 		if (!/compact/i.test(name) || info.source === "builtin" || samePath(info.path, ownEntry, platform)) return;
-		found.add(info.source);
+		found.add(sourceLabel(info));
 	};
 	for (const command of commands) if (command.source === "extension") check(command.name, command.sourceInfo);
 	for (const tool of tools) check(tool.name, tool.sourceInfo);
 	return [...found].sort();
+}
+
+/** The name of the tool that the conflict guard checks. */
+const GUARDED_TOOL = "compact_context";
+
+/**
+ * The owner of the compact_context tool when it is another extension, as sourceLabel gives it.
+ * pi gives the first extension that registered a tool name. Without a sourceInfo, or with the own entry file, the result is undefined.
+ */
+export function toolOwner(
+	tools: ReadonlyArray<{ name: string; sourceInfo?: SourceRef }>,
+	ownEntry: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	const info = tools.find((tool) => tool.name === GUARDED_TOOL)?.sourceInfo;
+	if (!info || typeof info.path !== "string" || samePath(info.path, ownEntry, platform)) return undefined;
+	return sourceLabel(info);
 }

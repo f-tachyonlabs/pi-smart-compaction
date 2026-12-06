@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { otherCompactionPackages, samePath } from "../lib/guard.ts";
+import { otherCompactionPackages, samePath, toolOwner } from "../lib/guard.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "sc-guard-"));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -58,5 +58,131 @@ describe("otherCompactionPackages", () => {
 			{ name: "no_source", sourceInfo: undefined },
 		];
 		expect(otherCompactionPackages(commands, tools, OWN)).toEqual(["git:github.com/a/a", "npm:b"]);
+	});
+});
+
+describe("toolOwner", () => {
+	test("another path gives its source; without a source, its path", () => {
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info("/x/other/index.ts", "npm:other") }], OWN)).toBe("npm:other");
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info("/x/other/index.ts", "") }], OWN)).toBe("/x/other/index.ts");
+	});
+
+	test("an origin word of pi (cli, local, auto) is not a package name: the path names the owner", () => {
+		for (const source of ["cli", "local", "auto"]) {
+			expect(toolOwner([{ name: "compact_context", sourceInfo: info("/x/other.ts", source) }], OWN)).toBe("/x/other.ts");
+		}
+		expect(otherCompactionPackages([{ name: "compactor", source: "extension", sourceInfo: info("/x/c.ts", "cli") }], [], OWN)).toEqual(["/x/c.ts"]);
+	});
+
+	test("the own path, also through a link, gives undefined; no compact_context gives undefined", () => {
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info(OWN, "local") }], OWN)).toBeUndefined();
+		const linkDir = join(TMP, "own-link");
+		symlinkSync(join(TMP, "own"), linkDir);
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info(join(linkDir, "extensions", "smart-compaction.ts"), "local") }], OWN)).toBeUndefined();
+		expect(toolOwner([{ name: "read", sourceInfo: info("/x/r.ts", "npm:r") }], OWN)).toBeUndefined();
+		expect(toolOwner([{ name: "compact_context" }], OWN)).toBeUndefined();
+	});
+
+	test("win32: C:\\Pkg\\Ext.ts and c:/pkg/ext.ts are the same path", () => {
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info("c:/pkg/ext.ts", "local") }], "C:\\Pkg\\Ext.ts", "win32")).toBeUndefined();
+		expect(toolOwner([{ name: "compact_context", sourceInfo: info("c:/pkg/other.ts", "npm:o") }], "C:\\Pkg\\Ext.ts", "win32")).toBe("npm:o");
+	});
+});
+
+describe("passive mode", () => {
+	const { register } = require("../lib/extension.ts");
+	const { runStatus } = require("../lib/command.ts");
+	const { fakePi } = require("./fakes.ts");
+	const PKG = join(import.meta.dir, "..");
+	const ENTRY = join(PKG, "extensions", "smart-compaction.ts");
+	const MODEL = { provider: "anthropic", id: "claude-haiku-5-5", api: "anthropic-messages", contextWindow: 1_000_000, reasoning: true };
+	const effective = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
+
+	function setup(owner: { path: string; source: string }) {
+		const pi: any = fakePi();
+		const summaries: unknown[] = [];
+		const deps = {
+			compact: async (...args: unknown[]) => {
+				summaries.push(args);
+				return { summary: "S", firstKeptEntryId: "e1", tokensBefore: 1 };
+			},
+			getSupportedThinkingLevels: () => ["off", "low", "medium", "high"],
+			SettingsManager: { create: () => ({ getCompactionSettings: () => effective, getRetrySettings: () => ({}), getBlockImages: () => false }) },
+			getAgentDir: () => join(TMP, "agent"),
+			pkgDir: PKG,
+			entryPath: ENTRY,
+			env: {},
+		};
+		const state = register(pi, deps);
+		pi.getAllTools = () => [{ name: "compact_context", sourceInfo: owner }];
+		pi.getCommands = () => [];
+		const notes: Array<[string, string]> = [];
+		const ctx: any = {
+			hasUI: true,
+			ui: { notify: (message: string, type: string) => notes.push([message, type]), setStatus: () => {} },
+			model: MODEL,
+			cwd: TMP,
+			isProjectTrusted: () => false,
+			getContextUsage: () => ({ tokens: 700_000, contextWindow: 1_000_000, percent: 70 }),
+			getSystemPrompt: () => "",
+		};
+		return { pi, state, deps, ctx, notes, summaries };
+	}
+
+	/** The requests that the reasoning handler saw: the changed ones and the unchanged ones of each reason. */
+	const handled = (state: any) => state.reasoning.requests + Object.values(state.reasoning.unchanged as Record<string, number>).reduce((a, b) => a + b, 0);
+
+	const signedPayload = () => ({
+		model: "claude-haiku-5-5",
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "Q1" }] },
+			{ role: "assistant", content: [{ type: "thinking", thinking: "t", signature: "s" }, { type: "text", text: "A1" }] },
+			{ role: "user", content: [{ type: "text", text: "Q2", cache_control: { type: "ephemeral" } }] },
+		],
+	});
+
+	test("another owner: one SC_CONFLICT warning, the handlers do nothing, and the status says passive", async () => {
+		const { pi, state, deps, ctx, notes, summaries } = setup({ path: "/x/other/index.ts", source: "npm:pi-other-compaction" });
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(state.passive).toEqual({ owner: "npm:pi-other-compaction" });
+		expect(notes).toHaveLength(1);
+		expect(notes[0][1]).toBe("warning");
+		expect(notes[0][0]).toStartWith("smart-compaction: another package owns compact_context: npm:pi-other-compaction. This package does nothing in this session.");
+		expect(notes[0][0]).toEndWith("(SC_CONFLICT)");
+		const payload = signedPayload();
+		expect(await pi.emit("before_provider_request", { payload }, ctx)).toBeUndefined();
+		expect(payload).toEqual(signedPayload());
+		expect(await pi.emit("context_with_system", { messages: [] }, ctx)).toBeUndefined();
+		expect(await pi.emit("turn_end", { entries: [], toolResults: [], outcome: "completed" }, ctx)).toBeUndefined();
+		const preparation = { firstKeptEntryId: "e1", messagesToSummarize: [], turnPrefixMessages: [], tokensBefore: 1, fileOps: { read: new Set(), edited: new Set() }, settings: effective };
+		expect(await pi.emit("session_before_compact", { preparation, branchEntries: [], signal: new AbortController().signal }, ctx)).toBeUndefined();
+		expect(await pi.emit("session_before_tree", { preparation: { userWantsSummary: true } }, ctx)).toBeUndefined();
+		await pi.emit("model_select", { model: { ...MODEL, id: "other" } }, ctx);
+		expect(summaries).toEqual([]);
+		expect(notes).toHaveLength(1);
+		expect(handled(state)).toBe(0);
+		pi.getCommands = () => [{ name: "compactor", source: "extension", sourceInfo: { path: "/x/other/index.ts", source: "npm:pi-other-compaction" } }];
+		await pi.emit("session_start", { reason: "reload" }, ctx);
+		expect(state.otherPackages).toEqual([]);
+		expect(runStatus(ctx, deps, state)).toHaveLength(1);
+		expect(runStatus(ctx, deps, state)[0]).toMatch(/^smart-compaction \S+: passive \(another package owns compact_context: npm:pi-other-compaction\)\.$/);
+	});
+
+	test("only the own tool: active, and no warning", async () => {
+		const { pi, state, ctx, notes } = setup({ path: ENTRY, source: "local" });
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(state.passive).toBeUndefined();
+		expect(notes).toEqual([]);
+		await pi.emit("before_provider_request", { payload: signedPayload() }, ctx);
+		expect(handled(state)).toBe(1);
+	});
+
+	test("a later session_start without the other owner makes the package active again", async () => {
+		const { pi, state, ctx } = setup({ path: "/x/other/index.ts", source: "npm:o" });
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		expect(state.passive).toEqual({ owner: "npm:o" });
+		pi.getAllTools = () => [{ name: "compact_context", sourceInfo: { path: ENTRY, source: "local" } }];
+		await pi.emit("session_start", { reason: "reload" }, ctx);
+		expect(state.passive).toBeUndefined();
 	});
 });
