@@ -44,6 +44,10 @@ export interface Deps {
 	now?: () => Date;
 	/** Output for print mode. The default is process.stdout.write. */
 	print?: (text: string) => void;
+	/** Error output for print mode. The default is process.stderr.write. */
+	printErr?: (text: string) => void;
+	/** Set the exit code of print mode. The default sets process.exitCode. */
+	setExitCode?: (code: number) => void;
 }
 
 /** The state that the /smart-compaction command reads. */

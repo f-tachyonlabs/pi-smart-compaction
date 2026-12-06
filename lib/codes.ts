@@ -9,6 +9,10 @@ export const CODES = {
 	SC_SETTINGS_LOAD: { meaning: "pi cannot load the compaction settings.", fix: "Fix settings.json. pi uses its defaults until then." },
 	SC_NEEDS_YES: { meaning: "The command has no UI for the confirmation, and --yes is missing.", fix: "Run /smart-compaction {sub} --yes to write these changes." },
 	SC_NO_STATE: { meaning: "reset found no earlier apply.", fix: "No action needed: apply did not change this agent directory." },
+	SC_STATE_FILE: {
+		meaning: "smart-compaction-state.json is not valid. apply and reset stop until you fix it.",
+		fix: "Fix {file}, or delete it. The backups folder next to settings.json keeps each earlier settings.json.",
+	},
 	SC_POLICY_FILE: {
 		meaning: "config.json or smart-compaction.json is not valid. The message tells which values apply until you fix the file.",
 		fix: "Fix {file}.",

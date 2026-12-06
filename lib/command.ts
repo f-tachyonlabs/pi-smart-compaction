@@ -1,10 +1,13 @@
-// The /smart-compaction command: status and apply.
-import { readFileSync } from "node:fs";
+// The /smart-compaction command: status, apply, and reset.
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CODES, ScError, scText } from "./codes.ts";
 import {
 	type EffectiveCompaction,
 	type ModelInfo,
 	type Policy,
+	blockValues,
+	buildCompactionBlock,
 	compactionStart,
 	isValidWindow,
 	modelValues,
@@ -14,7 +17,18 @@ import {
 	toolMinimum,
 } from "./policy.ts";
 import { newReasoningCounts } from "./reasoning.ts";
+import {
+	type Change,
+	applyChanges,
+	changeLines,
+	countChanges,
+	mergeCompaction,
+	parseSettings,
+	writeChangeFile,
+	writeSettingsChecked,
+} from "./settings-file.ts";
 import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
+import { deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
 import { switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
@@ -29,10 +43,16 @@ const readJson = (path: string): Record<string, any> => {
 	}
 };
 
-/** Show a report: a notification with a UI, else text on stdout. */
-export function report(ctx: any, deps: Deps, lines: string[]): void {
-	if (ctx.hasUI) ctx.ui.notify(lines.join("\n"), "info");
-	else (deps.print ?? ((text: string) => process.stdout.write(text)))(`${lines.join("\n")}\n`);
+/**
+ * Show a report. With a UI: a notification of this level. Without a UI: "info" goes to stdout; "warning" goes to stderr
+ * and sets the exit code 1, so that a script sees the failure.
+ */
+export function report(ctx: any, deps: Deps, lines: string[], level: "info" | "warning" = "info"): void {
+	const text = lines.join("\n");
+	if (ctx.hasUI) return ctx.ui.notify(text, level);
+	if (level === "info") return (deps.print ?? ((t: string) => process.stdout.write(t)))(`${text}\n`);
+	(deps.printErr ?? ((t: string) => process.stderr.write(t)))(`${text}\n`);
+	(deps.setExitCode ?? ((code: number) => (process.exitCode = code)))(1);
 }
 
 /** The models of the current scope, as provider, id, and contextWindow. */
@@ -44,11 +64,183 @@ export function listModels(ctx: any): ModelInfo[] {
 	}));
 }
 
-/** Opt in to the policy threshold. Task 6 of the plan builds it. */
-export async function runApply(ctx: any, deps: Deps): Promise<string[]> {
-	const lines = ["apply: not built yet."];
-	report(ctx, deps, lines);
-	return lines;
+/** The most value lines in the confirm dialog. The change file has the full list. */
+const DIALOG_LINES = 20;
+
+/** The version in <pkgDir>/package.json. */
+const packageVersion = (deps: Deps) => String(readJson(join(deps.pkgDir, "package.json")).version ?? "unknown");
+
+/** Read <agentDir>/settings.json. A missing file gives {}. A parse error throws SC_SETTINGS_PARSE. */
+function readSettings(path: string): Record<string, unknown> {
+	return existsSync(path) ? parseSettings(readFileSync(path, "utf8"), path) : {};
+}
+
+/** The confirm text: the head lines, the counts, the first changed or removed values, and the path of the change file. */
+function dialogText(head: string[], changes: Change[], changeFile: string): string {
+	const counts = countChanges(changes);
+	// The new values are a count only. The existing values that change or go away are listed.
+	const listed = changeLines(changes.filter((c) => c.old !== null));
+	const shown = listed.slice(0, DIALOG_LINES);
+	const more = listed.length - shown.length;
+	return [
+		...head,
+		`Changes: ${fmt(counts.added)} new, ${fmt(counts.changed)} changed, ${fmt(counts.removed)} removed.`,
+		...shown,
+		...(more > 0 ? [`and ${fmt(more)} more.`] : []),
+		`Full list: ${changeFile}`,
+	].join("\n");
+}
+
+/**
+ * The shared steps of apply and reset after the change list exists: the change file, the confirm dialog (or --yes),
+ * the checked write with a backup, and the result lines. The result is the result lines, or undefined when nothing changed.
+ */
+async function confirmAndWrite(
+	sub: "apply" | "reset",
+	args: string[],
+	ctx: any,
+	deps: Deps,
+	plan: { path: string; expected: unknown; next: Record<string, unknown>; changes: Change[]; head: string[]; title: string; existed: boolean },
+): Promise<{ lines: string[]; written: boolean }> {
+	const now = deps.now?.() ?? new Date();
+	const backupDir = join(deps.getAgentDir(), "backups");
+	const all = changeLines(plan.changes);
+	const changeFile = writeChangeFile(backupDir, "settings.json", all, now);
+	if (ctx.hasUI) {
+		const yes = await ctx.ui.confirm(plan.title, dialogText(plan.head, plan.changes, changeFile));
+		if (!yes) return { lines: ["Nothing changed."], written: false };
+	} else {
+		const listing = [...plan.head, ...all];
+		if (!args.includes("--yes")) {
+			const fix = CODES.SC_NEEDS_YES.fix.replace("{sub}", sub);
+			return { lines: [...listing, `Change list: ${changeFile}`, scText("SC_NEEDS_YES", "nothing changed: print mode has no confirmation dialog.", fix)], written: false };
+		}
+		(deps.print ?? ((t: string) => process.stdout.write(t)))(`${listing.join("\n")}\n`);
+	}
+	const { backup } = writeSettingsChecked(plan.path, plan.expected, plan.next, backupDir, now);
+	const backupText = backup ?? (plan.existed ? "none" : "none (settings.json did not exist)");
+	return { lines: [`Changed: ${fmt(plan.changes.length)} values. Backup: ${backupText}. Change list: ${changeFile}.`], written: true };
+}
+
+/**
+ * Run apply or reset, and report the lines as info. An ScError stops the command before the write of settings.json (or the
+ * write itself fails), so it gives a warning report with its message and "Nothing changed.". Other errors go to pi.
+ */
+async function guarded(ctx: any, deps: Deps, run: () => Promise<string[]>): Promise<string[]> {
+	try {
+		const lines = await run();
+		report(ctx, deps, lines, "info");
+		return lines;
+	} catch (err) {
+		if (!(err instanceof ScError)) throw err;
+		const lines = [err.message, "Nothing changed."];
+		report(ctx, deps, lines, "warning");
+		return lines;
+	}
+}
+
+/** The threshold line of the current model, before and after. */
+function thresholdLine(ctx: any, before: unknown, after: Record<string, unknown>): string[] {
+	const model = ctx.model;
+	if (!model || !isValidWindow(model.contextWindow)) return [];
+	const key = `${model.provider}/${model.id}`;
+	const startOf = (compaction: unknown) => {
+		const block = (compaction && typeof compaction === "object" ? compaction : {}) as any;
+		// pi's defaults apply to a missing field: reserveTokens 16,384.
+		const values = blockValues({ reserveTokens: 16_384, keepRecentTokens: 20_000, ...block, modelOverrides: block.modelOverrides ?? {} }, key);
+		return compactionStart(model.contextWindow, values.reserveTokens);
+	};
+	return [`${key}: compaction starts at ${fmt(startOf(before))} tokens now, and at ${fmt(startOf(after))} tokens after the change.`];
+}
+
+/**
+ * Opt in to the policy threshold. Write the policy values of each registry model into <agentDir>/settings.json,
+ * and record each change in the state file. args can hold "--yes" for print mode.
+ */
+export async function runApply(args: string[], ctx: any, deps: Deps, state: ExtensionState): Promise<string[]> {
+	return guarded(ctx, deps, async () => {
+		const agentDir = deps.getAgentDir();
+		const previous = readStateChecked(agentDir);
+		if (previous.error) throw previous.error;
+		const path = join(agentDir, "settings.json");
+		const existed = existsSync(path);
+		const settings = readSettings(path);
+		const models = listModels(ctx).filter((m) => typeof m.provider === "string" && typeof m.id === "string" && isValidWindow(m.contextWindow));
+		const block = buildCompactionBlock(models, state.policy);
+		const { compaction, changes } = mergeCompaction(settings.compaction, block, models.map((m) => `${m.provider}/${m.id}`));
+		const record = (written: Change[]) =>
+			writeState(agentDir, {
+				version: packageVersion(deps),
+				time: (deps.now?.() ?? new Date()).toISOString(),
+				policy: state.policy,
+				changes: mergeStateChanges(previous.state?.changes ?? [], written),
+			});
+		if (changes.length === 0) {
+			record([]);
+			return ["Up to date: settings.json already has the policy values."];
+		}
+		const result = await confirmAndWrite("apply", args, ctx, deps, {
+			path,
+			expected: settings.compaction,
+			next: compaction,
+			changes,
+			head: thresholdLine(ctx, settings.compaction, compaction),
+			title: "Apply the smart-compaction threshold?",
+			existed,
+		});
+		if (!result.written) return result.lines;
+		record(changes);
+		if (!ctx.hasUI) return result.lines;
+		await ctx.reload?.();
+		return [...result.lines, "This session reloads now."];
+	});
+}
+
+/**
+ * Undo apply. For each value in the state file that settings.json still holds, put back the old value (or delete the field).
+ * List each value that changed after apply, and keep it. Then delete the state file.
+ */
+export async function runReset(args: string[], ctx: any, deps: Deps, _state: ExtensionState): Promise<string[]> {
+	return guarded(ctx, deps, async () => {
+		const agentDir = deps.getAgentDir();
+		const stateFile = readStateChecked(agentDir);
+		if (stateFile.error) throw stateFile.error;
+		if (!stateFile.state) return [scText("SC_NO_STATE", "reset found no earlier apply in this agent directory.", CODES.SC_NO_STATE.fix)];
+		const path = join(agentDir, "settings.json");
+		const existed = existsSync(path);
+		const settings = readSettings(path);
+		const current = (settings.compaction ?? {}) as Record<string, any>;
+		const valueNow = (c: Change): number | null => {
+			const entry = c.model === null ? current : current.modelOverrides?.[c.model];
+			return entry && typeof entry === "object" && c.field in entry ? entry[c.field] : null;
+		};
+		const back: Change[] = [];
+		const skipped: string[] = [];
+		for (const c of stateFile.state.changes) {
+			if (valueNow(c) === c.new) back.push({ ...c, old: c.new, new: c.old });
+			else skipped.push(`Skipped (changed after apply): ${changeLines([c])[0]}`);
+		}
+		if (back.length === 0) {
+			deleteState(agentDir);
+			return [...skipped, "Nothing to reset: settings.json has none of the values that apply wrote. The opt-in record is deleted."];
+		}
+		const next = applyChanges(settings.compaction, back);
+		const result = await confirmAndWrite("reset", args, ctx, deps, {
+			path,
+			expected: settings.compaction,
+			next,
+			changes: back,
+			head: [...skipped, ...thresholdLine(ctx, settings.compaction, next)],
+			title: "Reset the smart-compaction threshold?",
+			existed,
+		});
+		if (!result.written) return result.lines;
+		deleteState(agentDir);
+		const lines = [...skipped, ...result.lines];
+		if (!ctx.hasUI) return lines;
+		await ctx.reload?.();
+		return [...lines, "This session reloads now."];
+	});
 }
 
 /** The status line of the summary instructions. PI_SMART_COMPACTION_SUMMARY=off turns them off. */
@@ -159,8 +351,14 @@ export async function runCommand(args: string, ctx: any, deps: Deps, state: Exte
 		await state.toolLoad;
 		return report(ctx, deps, runStatus(ctx, deps, state));
 	}
-	if (sub === "apply") {
-		await runApply(ctx, deps);
+	const rest = args.trim().split(/\s+/).filter(Boolean).slice(1);
+	const flagsOk = rest.every((arg) => arg === "--yes");
+	if (sub === "apply" && flagsOk) {
+		await runApply(rest, ctx, deps, state);
+		return;
+	}
+	if (sub === "reset" && flagsOk) {
+		await runReset(rest, ctx, deps, state);
 		return;
 	}
 	report(ctx, deps, [USAGE]);

@@ -1,0 +1,83 @@
+// The opt-in state file <agentDir>/smart-compaction-state.json. apply writes it, reset reads and deletes it.
+// It records the version, the time, the policy, and each value that apply changed (old and new).
+// The drift warnings show only when this file exists.
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CODES, ScError } from "./codes.ts";
+import type { Policy } from "./policy.ts";
+import type { Change } from "./settings-file.ts";
+
+export const STATE_FILE = "smart-compaction-state.json";
+
+export interface OptInState {
+	/** The version of the package at the last apply. */
+	version: string;
+	/** The time of the last apply, as an ISO string. */
+	time: string;
+	/** The policy of the last apply. */
+	policy: Policy;
+	/** Each value that apply changed. old is the value before the first apply that changed it. */
+	changes: Change[];
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isValue = (value: unknown) => value === null || typeof value === "number";
+const isChange = (value: unknown): value is Change =>
+	isObject(value) &&
+	(value.model === null || typeof value.model === "string") &&
+	(value.field === "reserveTokens" || value.field === "keepRecentTokens") &&
+	isValue(value.old) &&
+	isValue(value.new);
+
+/** Read the state file. A missing file gives {}. A file that is not valid gives an error with a code. */
+export function readState(agentDir: string): { state?: OptInState; error?: string } {
+	const r = readStateChecked(agentDir);
+	return r.error ? { error: r.error.message } : r;
+}
+
+/** readState for apply and reset: the error is an ScError, so that the command can stop with it. */
+export function readStateChecked(agentDir: string): { state?: OptInState; error?: ScError } {
+	const file = join(agentDir, STATE_FILE);
+	if (!existsSync(file)) return {};
+	const fail = (reason: string) => ({ error: new ScError("SC_STATE_FILE", `${file}: ${reason}`, CODES.SC_STATE_FILE.fix.replace("{file}", file)) });
+	let raw: unknown;
+	try {
+		raw = JSON.parse(readFileSync(file, "utf8"));
+	} catch (err) {
+		return fail(`the file does not parse (${(err as Error).message}).`);
+	}
+	if (!isObject(raw)) return fail("the file must contain a JSON object.");
+	if (typeof raw.version !== "string" || typeof raw.time !== "string" || !isObject(raw.policy) || !Array.isArray(raw.changes)) {
+		return fail('the file must have "version", "time", "policy", and "changes".');
+	}
+	if (!raw.changes.every(isChange)) return fail('an item of "changes" is not valid.');
+	return { state: raw as unknown as OptInState };
+}
+
+/** Write the state file: a temporary file, then a rename. */
+export function writeState(agentDir: string, state: OptInState): void {
+	const file = join(agentDir, STATE_FILE);
+	const temporary = join(agentDir, `.${STATE_FILE}.tmp-${process.pid}`);
+	writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
+	renameSync(temporary, file);
+}
+
+/** Delete the state file. A missing file is not an error. */
+export function deleteState(agentDir: string): void {
+	rmSync(join(agentDir, STATE_FILE), { force: true });
+}
+
+/**
+ * Join the changes of an earlier apply and of a new apply. For the same model and field, keep the earlier old value and
+ * take the later new value. A record whose old value is equal to its new value goes away. The order: the earlier records, then the new ones.
+ */
+export function mergeStateChanges(previous: readonly Change[], next: readonly Change[]): Change[] {
+	const id = (c: Change) => `${c.model === null ? "" : `m:${c.model}`}\u0000${c.field}`;
+	const merged = new Map<string, Change>();
+	for (const c of previous) merged.set(id(c), { ...c });
+	for (const c of next) {
+		const earlier = merged.get(id(c));
+		merged.set(id(c), earlier ? { ...earlier, new: c.new } : { ...c });
+	}
+	return [...merged.values()].filter((c) => c.old !== c.new);
+}

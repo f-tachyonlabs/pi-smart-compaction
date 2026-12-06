@@ -280,3 +280,270 @@ test("the command: the switches turn the context notes, the tool, and the reason
 		expect(notes[0]).toContain(line);
 	}
 });
+
+// apply and reset. The fakes use the real settings file, the real lock, and a fake confirm dialog.
+describe("apply and reset", () => {
+	const { runApply, runReset } = require("../lib/command.ts");
+	const { readState, STATE_FILE } = require("../lib/state.ts");
+	const { existsSync, readdirSync } = require("node:fs");
+	const NOW = new Date(2026, 11, 3, 10, 0, 0);
+	const settingsPath = (dir: string) => join(dir, "settings.json");
+	const backupFiles = (dir: string) => (existsSync(join(dir, "backups")) ? (readdirSync(join(dir, "backups")) as string[]).sort() : []);
+
+	/** A context with a UI. answer is the reply of the confirm dialog; before runs inside the dialog. */
+	function uiContext(dir: string, options: { answer?: boolean; before?: () => void; models?: any[] } = {}) {
+		const notes: Array<[string, string]> = [];
+		const confirms: Array<[string, string]> = [];
+		let reloads = 0;
+		const models = options.models ?? MODELS.map((x) => ({ ...x, api: "anthropic-messages", name: x.id }));
+		const ctx: any = {
+			hasUI: true,
+			ui: {
+				notify: (message: string, type: string) => notes.push([message, type]),
+				confirm: async (title: string, message: string) => {
+					confirms.push([title, message]);
+					options.before?.();
+					return options.answer ?? true;
+				},
+			},
+			model: { provider: "anthropic", id: "claude-haiku-5-5", api: "anthropic-messages", contextWindow: 1_000_000 },
+			modelRegistry: { getAll: () => models },
+			cwd: dir,
+			isProjectTrusted: () => false,
+			reload: async () => {
+				reloads++;
+			},
+		};
+		return { ctx, notes, confirms, reloads: () => reloads };
+	}
+
+	/** A context without a UI, as in print mode. */
+	function printContext(dir: string) {
+		return { ...uiContext(dir), ctx: { ...uiContext(dir).ctx, hasUI: false, ui: undefined } };
+	}
+
+	function applyDeps(dir: string) {
+		const out: string[] = [];
+		const err: string[] = [];
+		const exitCodes: number[] = [];
+		const d = {
+			...deps(dir, out),
+			now: () => NOW,
+			printErr: (text: string) => err.push(text),
+			setExitCode: (code: number) => exitCodes.push(code),
+		};
+		return { d, out, err, exitCodes };
+	}
+
+	/** The state of register() for an agent dir, with the merged policy. */
+	const stateFor = (dir: string) => register(fakePi(), { ...deps(dir), env: {} });
+
+	const OLD = { packages: ["x"], compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 }, theme: "dark" };
+
+	test("UI, Yes: the write, a backup, a change file, the state file, and one reload", async () => {
+		const dir = agentDir(JSON.stringify(OLD, null, 2));
+		const { ctx, notes, confirms, reloads } = uiContext(dir);
+		const { d } = applyDeps(dir);
+		const lines = await runApply([], ctx, d, stateFor(dir));
+		const settings = readJson(settingsPath(dir));
+		expect(settings.compaction).toEqual({ ...buildCompactionBlock(MODELS), enabled: true });
+		expect(Object.keys(settings)).toEqual(["packages", "compaction", "theme"]);
+		expect(backupFiles(dir)).toEqual(["settings.json.20261203-100000.smart-compaction", "settings.json.smart-compaction-changes-20261203-100000.txt"]);
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0][0]).toBe("Apply the smart-compaction threshold?");
+		const state = readState(dir).state;
+		expect(state.policy).toEqual(DEFAULT_POLICY);
+		expect(state.version).toBe(VERSION);
+		expect(state.time).toBe(NOW.toISOString());
+		expect(state.changes).toContainEqual({ model: null, field: "reserveTokens", old: 16_384, new: 32_769 });
+		expect(reloads()).toBe(1);
+		expect(lines.join("\n")).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
+		expect(lines.at(-1)).toBe("This session reloads now.");
+		expect(notes.at(-1)?.[1]).toBe("info");
+	});
+
+	test("the confirm text: the threshold before and after, the counts, the changed values, and the change file", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const { ctx, confirms } = uiContext(dir);
+		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		const message = confirms[0][1];
+		expect(message).toContain("anthropic/claude-haiku-5-5: compaction starts at 983,617 tokens now, and at 600,000 tokens after the change.");
+		expect(message).toContain("Changes: 3 new, 2 changed, 0 removed.");
+		expect(message).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(message).toContain(`Full list: ${join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000.txt")}`);
+	});
+
+	test("UI, No: no write, no backup, no state file", async () => {
+		const text = JSON.stringify(OLD);
+		const dir = agentDir(text);
+		const { ctx, reloads } = uiContext(dir, { answer: false });
+		const lines = await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		expect(lines).toEqual(["Nothing changed."]);
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+		expect(backupFiles(dir).some((f: string) => f.endsWith(".smart-compaction"))).toBe(false);
+		expect(reloads()).toBe(0);
+	});
+
+	test("1,700 models: the dialog has at most 20 value lines, the counts, and the path; the change file has each change", async () => {
+		const many = Array.from({ length: 1_700 }, (_, i) => ({ provider: "p", id: `m${String(i).padStart(4, "0")}`, contextWindow: 1_000_000, api: "x", name: "x" }));
+		const overrides = Object.fromEntries(many.map((m) => [`p/${m.id}`, { reserveTokens: 1_000 }]));
+		const dir = agentDir(JSON.stringify({ compaction: { reserveTokens: 16_384, keepRecentTokens: 20_000, modelOverrides: overrides } }));
+		const { ctx, confirms } = uiContext(dir, { models: many });
+		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		const message = confirms[0][1];
+		const valueLines = message.split("\n").filter((line: string) => line.includes(" → "));
+		expect(valueLines).toHaveLength(20);
+		expect(message).toContain("and 1,682 more.");
+		const changeFile = join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000.txt");
+		expect(message).toContain(`Full list: ${changeFile}`);
+		expect(readFileSync(changeFile, "utf8").trim().split("\n")).toHaveLength(1_702);
+	});
+
+	test("no UI and no --yes: no write; stdout has each change and the --yes command, and the exit code stays 0", async () => {
+		const text = JSON.stringify(OLD);
+		const dir = agentDir(text);
+		const { d, out, err, exitCodes } = applyDeps(dir);
+		await runApply([], printContext(dir).ctx, d, stateFor(dir));
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
+		const printed = out.join("");
+		expect(printed).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(printed.trimEnd()).toEndWith("(SC_NEEDS_YES)");
+		expect(printed).toContain("Run /smart-compaction apply --yes to write these changes.");
+		expect([err, exitCodes]).toEqual([[], []]);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	test("no UI and --yes: the write; stdout lists each change; no reload", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const { d, out } = applyDeps(dir);
+		const p = printContext(dir);
+		await runApply(["--yes"], p.ctx, d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(out.join("")).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(p.reloads()).toBe(0);
+	});
+
+	test("a settings.json that does not parse: a warning with the UI; stderr and exit code 1 in print mode (X8)", async () => {
+		const dir = agentDir("{ nope");
+		const ui = uiContext(dir);
+		await runApply([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.notes).toHaveLength(1);
+		expect(ui.notes[0][1]).toBe("warning");
+		expect(ui.notes[0][0]).toContain("(SC_SETTINGS_PARSE)");
+		expect(ui.notes[0][0]).toEndWith("Nothing changed.");
+		const { d, out, err, exitCodes } = applyDeps(dir);
+		await runApply(["--yes"], printContext(dir).ctx, d, stateFor(dir));
+		expect(out).toEqual([]);
+		expect(err.join("")).toContain("(SC_SETTINGS_PARSE)");
+		expect(exitCodes).toEqual([1]);
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe("{ nope");
+	});
+
+	test("a change of the file during the dialog: SC_SETTINGS_CHANGED, the file stays, and no state file", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		const edited = JSON.stringify({ ...OLD, compaction: { ...OLD.compaction, keepRecentTokens: 1 } });
+		const { ctx, notes } = uiContext(dir, { before: () => writeFileSync(settingsPath(dir), edited) });
+		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe(edited);
+		expect(notes.at(-1)?.[0]).toContain("(SC_SETTINGS_CHANGED)");
+		expect(notes.at(-1)?.[1]).toBe("warning");
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	test("a missing settings.json: apply makes it, without a backup", async () => {
+		const dir = tmpDir();
+		const { ctx } = uiContext(dir);
+		const lines = await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		// apply never adds "enabled". pi's default is on.
+		const { enabled: _, ...withoutEnabled } = buildCompactionBlock(MODELS);
+		expect(readJson(settingsPath(dir)).compaction).toEqual(withoutEnabled);
+		expect(lines.join("\n")).toContain("Backup: none (settings.json did not exist).");
+	});
+
+	test("no change: the up-to-date line, no dialog, and a state file", async () => {
+		const dir = agentDir();
+		const { ctx, confirms, reloads } = uiContext(dir);
+		const lines = await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		expect(lines).toEqual(["Up to date: settings.json already has the policy values."]);
+		expect(confirms).toEqual([]);
+		expect(reloads()).toBe(0);
+		expect(readState(dir).state.changes).toEqual([]);
+	});
+
+	test("a second apply after a policy change keeps the first old value in the state file", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		writeFileSync(join(dir, "smart-compaction.json"), JSON.stringify({ responseReserve: 30_000 }));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const state = readState(dir).state;
+		expect(state.changes.find((c: any) => c.model === null && c.field === "reserveTokens")).toEqual({ model: null, field: "reserveTokens", old: 16_384, new: 30_001 });
+		expect(state.policy.responseReserve).toBe(30_000);
+	});
+
+	test("reset after apply: the old values come back, a value that the user changed stays, and the state file goes away", async () => {
+		const key = "openrouter/anthropic/claude-x.y";
+		const models = [...MODELS, m("openrouter", "anthropic/claude-x.y", 1_000_000)].map((x) => ({ ...x, api: "x", name: x.id }));
+		const original = { ...OLD, compaction: { ...OLD.compaction, modelOverrides: { [key]: { reserveTokens: 1_000, mine: true } } } };
+		const dir = agentDir(JSON.stringify(original));
+		await runApply([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
+		// The user changes one value after apply.
+		const after = readJson(settingsPath(dir));
+		after.compaction.keepRecentTokens = 12_345;
+		writeFileSync(settingsPath(dir), JSON.stringify(after));
+		const ui = uiContext(dir, { models });
+		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.confirms[0][0]).toBe("Reset the smart-compaction threshold?");
+		const back = readJson(settingsPath(dir)).compaction;
+		expect(back).toEqual({ ...original.compaction, keepRecentTokens: 12_345 });
+		expect(lines).toContain("Skipped (changed after apply): (all models) keepRecentTokens: 20,000 → 40,000");
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+		expect(ui.reloads()).toBe(1);
+	});
+
+	test("a state file that is not valid: apply and reset stop with SC_STATE_FILE, and nothing changes", async () => {
+		const text = JSON.stringify(OLD);
+		const dir = agentDir(text);
+		writeFileSync(join(dir, STATE_FILE), "{ nope");
+		for (const run of [runApply, runReset]) {
+			const ui = uiContext(dir);
+			await run([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+			expect(ui.notes[0][1]).toBe("warning");
+			expect(ui.notes[0][0]).toContain("(SC_STATE_FILE)");
+			expect(ui.confirms).toEqual([]);
+		}
+		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
+	});
+
+	test("reset without a state file: SC_NO_STATE as info, and exit code 0", async () => {
+		const dir = agentDir();
+		const { d, out, exitCodes } = applyDeps(dir);
+		await runReset(["--yes"], printContext(dir).ctx, d, stateFor(dir));
+		expect(out.join("").trimEnd()).toEndWith("(SC_NO_STATE)");
+		expect(exitCodes).toEqual([]);
+	});
+
+	test("reset when no record applies: no write, and the state file goes away", async () => {
+		const dir = agentDir(JSON.stringify(OLD));
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		writeFileSync(settingsPath(dir), JSON.stringify(OLD));
+		const ui = uiContext(dir);
+		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
+		expect(ui.confirms).toEqual([]);
+		expect(readJson(settingsPath(dir))).toEqual(OLD);
+		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
+	});
+
+	test("the command: apply and reset take --yes, and another argument gives the usage line", async () => {
+		const pi = fakePi();
+		const dir = agentDir(JSON.stringify(OLD));
+		const { d, out } = applyDeps(dir);
+		register(pi, { ...d, env: {} });
+		await pi.commands["smart-compaction"].handler("apply --yes", printContext(dir).ctx);
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		await pi.commands["smart-compaction"].handler("reset --yes", printContext(dir).ctx);
+		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(16_384);
+		await pi.commands["smart-compaction"].handler("apply --force", printContext(dir).ctx);
+		expect(out.at(-1)).toBe(`${USAGE}\n`);
+	});
+});
