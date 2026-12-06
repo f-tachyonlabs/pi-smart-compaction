@@ -111,6 +111,15 @@ describe("loadUserConfig", () => {
 		);
 	});
 
+	test("a percent key that 0.1.2 accepted and 0.1.3 rejects keeps the other keys of the file", () => {
+		const dir = json({ ceilingPercent: 70, maxPercent: 60, keepRecent: 30_000 });
+		const r = loadUserConfig(dir, {}, DEFAULT_POLICY);
+		expect(r.policy).toEqual({ ...DEFAULT_POLICY, maxPercent: 60, keepRecent: 30_000 });
+		expect(r.warnings).toHaveLength(1);
+		expect(r.warnings[0]).toContain('"ceilingPercent" must not be above "maxPercent".');
+		expect(r.warnings[0]).toEndWith("(SC_POLICY_FILE)");
+	});
+
 	test("an unknown key: one warning that names each unknown key, and the other keys apply", () => {
 		const dir = json({ trigerr: "off", limitt: 1, trigger: "off" });
 		const r = loadUserConfig(dir, {}, DEFAULT_POLICY);

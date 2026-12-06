@@ -10,6 +10,7 @@ import {
 	changeLines,
 	countChanges,
 	mergeCompaction,
+	stillApplied,
 	parseSettings,
 	withSettingsLock,
 	writeChangeFile,
@@ -52,14 +53,14 @@ describe("mergeCompaction", () => {
 		expect(compaction).toEqual({
 			enabled: false,
 			foo: 1,
-			reserveTokens: block.reserveTokens,
+			reserveTokens: 16_384,
 			modelOverrides: {
 				"x/y": { reserveTokens: 5 },
-				"b/w1m": { reserveTokens: 400_001, bar: 2 },
+				"b/w1m": { reserveTokens: 400_001, keepRecentTokens: 40_000, bar: 2 },
 				"c/w128k": block.modelOverrides["c/w128k"],
 			},
-			keepRecentTokens: block.keepRecentTokens,
 		});
+		expect(changes.some((c) => c.model === null)).toBe(false);
 		// The input does not change.
 		expect(current.modelOverrides["b/w1m"]).toEqual({ reserveTokens: 1, bar: 2 });
 		expect(changes).toContainEqual({ model: "b/w1m", field: "reserveTokens", old: 1, new: 400_001 });
@@ -99,11 +100,44 @@ describe("mergeCompaction", () => {
 		expect(changes).toContainEqual({ model: "e/extra", field: "reserveTokens", old: 7, new: null });
 	});
 
-	test("the order of the changes: the top-level fields first, then the models in sorted order", () => {
+	test("earlier top-level records: a value that the file still holds goes back, and a value that the user changed stays", () => {
+		const earlier: Change[] = [
+			{ model: null, field: "reserveTokens", old: 16_384, new: 32_769 },
+			{ model: null, field: "keepRecentTokens", old: null, new: 40_000 },
+		];
+		const held = mergeCompaction({ reserveTokens: 32_769, keepRecentTokens: 40_000 }, block, [], earlier);
+		expect(held.changes.slice(0, 2)).toEqual([
+			{ model: null, field: "reserveTokens", old: 32_769, new: 16_384 },
+			{ model: null, field: "keepRecentTokens", old: 40_000, new: null },
+		]);
+		expect(held.compaction.reserveTokens).toBe(16_384);
+		expect("keepRecentTokens" in held.compaction).toBe(false);
+		const changed = mergeCompaction({ reserveTokens: 20_000, keepRecentTokens: 40_000 }, block, [], earlier);
+		expect(changed.changes.filter((c) => c.model === null)).toEqual([{ model: null, field: "keepRecentTokens", old: 40_000, new: null }]);
+		expect(changed.compaction.reserveTokens).toBe(20_000);
+		// A record of a model does not change the top level.
+		const model = mergeCompaction({}, block, [], [{ model: "b/w1m", field: "reserveTokens", old: null, new: 400_001 }]);
+		expect(model.changes.some((c) => c.model === null)).toBe(false);
+	});
+
+	test("an earlier record with an explicit null puts back the null", () => {
+		const earlier: Change[] = [{ model: null, field: "reserveTokens", old: null, oldNull: true, new: 32_769 }];
+		const { changes, compaction } = mergeCompaction({ reserveTokens: 32_769 }, block, [], earlier);
+		expect(changes[0]).toEqual({ model: null, field: "reserveTokens", old: 32_769, new: null, newNull: true });
+		expect(compaction.reserveTokens).toBeNull();
+	});
+
+	test("stillApplied: the same value, or the same absent field", () => {
+		const current = { reserveTokens: 32_769, modelOverrides: { "a/b": { keepRecentTokens: 1 } } };
+		expect(stillApplied(current, { model: null, field: "reserveTokens", old: 16_384, new: 32_769 })).toBe(true);
+		expect(stillApplied(current, { model: null, field: "keepRecentTokens", old: 1, new: null })).toBe(true);
+		expect(stillApplied(current, { model: "a/b", field: "keepRecentTokens", old: null, new: 2 })).toBe(false);
+		expect(stillApplied(current, { model: "a/b", field: "keepRecentTokens", old: 5, new: 1 })).toBe(true);
+	});
+
+	test("the order of the changes: the models in sorted order", () => {
 		const { changes } = mergeCompaction({}, block, ["c/w128k", "b/w1m"]);
 		expect(changes.map((c) => `${c.model} ${c.field}`)).toEqual([
-			"null reserveTokens",
-			"null keepRecentTokens",
 			...Object.keys(block.modelOverrides)
 				.sort()
 				.flatMap((key) => Object.keys(block.modelOverrides[key]).map((field) => `${key} ${field}`)),

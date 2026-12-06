@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODES, scText } from "./codes.ts";
-import { USAGE, runCommand, takeReloadHandoff } from "./command.ts";
+import { USAGE, applyAgainLine, runCommand, takeReloadHandoff } from "./command.ts";
 import {
 	type EffectiveCompaction,
 	isValidWindow,
@@ -291,7 +291,14 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 			errorsShown = true;
 			for (const error of loadErrors) ctx.ui.notify(error, "warning");
 		}
-		if (readOptIn(ctx) !== "on") return;
+		if (readOptIn(ctx) === "none") return;
+		// An apply of 0.1.2 or earlier wrote top-level values. Ask for apply again, one time in a session.
+		if (!warnedKeys.has("apply-again")) {
+			const record = readStateChecked(deps.getAgentDir()).state;
+			const again = record ? applyAgainLine(deps.getAgentDir(), record) : undefined;
+			if (again) warnOnce(ctx, "apply-again", again);
+		}
+		if (optIn !== "on") return;
 		if (!model || isVirtualModel(model) || !isValidWindow(model.contextWindow)) return;
 		const key = `${model.provider}/${model.id}`;
 		if (warnedModels.has(key)) return;

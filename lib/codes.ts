@@ -31,6 +31,10 @@ export const CODES = {
 		fix: "Run /smart-compaction apply. If a trusted project sets this value, change it there.",
 	},
 	SC_POLICY_CHANGED: { meaning: "The policy changed after the last apply.", fix: "Run /smart-compaction apply." },
+	SC_APPLY_AGAIN: {
+		meaning: "The opt-in record is from an earlier version that wrote top-level values. Models that the registry did not have can get a wrong threshold.",
+		fix: "Run /smart-compaction apply.",
+	},
 	SC_COMPACTION_OFF: {
 		meaning: "After the opt-in, automatic compaction is off.",
 		fix: "Set compaction.enabled to true in settings.json, or delete the key.",

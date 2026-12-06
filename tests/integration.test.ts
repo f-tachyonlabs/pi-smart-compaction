@@ -299,6 +299,25 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 		expect(lastAssistantText(run.session.sessionManager.getEntries())).toBe("DONE");
 	}, 30_000);
 
+	test("a model that is not in the registry uses pi's defaults after apply (no top-level values)", async () => {
+		const run = await startSession("defaults", {} as any, {}, []);
+		const notes: string[] = [];
+		const ui = { notify: (message: string) => notes.push(message), confirm: async () => true };
+		await run.session.bindExtensions({
+			uiContext: new Proxy(ui, { get: (target: any, name) => target[name] ?? (() => undefined) }),
+			mode: "interactive",
+			commandContextActions: { reload: async () => {} },
+			onError: () => {},
+		});
+		await run.session.prompt("/smart-compaction apply");
+		const dir = join(TMP, "defaults", "agent");
+		const compaction = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).compaction;
+		expect(Object.keys(compaction).sort()).toEqual(["enabled", "modelOverrides"]);
+		const other = { provider: "other", id: "small-32k", contextWindow: 32_768 };
+		// pi's default reserve: compaction starts at 32,768 - 16,384 + 1 = 16,385 tokens, not at 0.
+		expect(pi.SettingsManager.create(dir, dir).getCompactionSettings(other).reserveTokens).toBe(16_384);
+	}, 30_000);
+
 	test("apply and reset with a UI: the session reloads, the new instance shows the result, and pi reports no error", async () => {
 		const run = await startSession("reload", { reserveTokens: 16_384, keepRecentTokens: 20_000 }, {}, []);
 		const notes: Array<[string, string]> = [];
@@ -326,17 +345,22 @@ describe("integration (pi AgentSession with the faux provider)", () => {
 			onError: (error: any) => errors.push(error.error),
 		});
 		const dir = join(TMP, "reload", "agent");
-		const reserve = () => JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).compaction.reserveTokens;
+		const key = `${session.model.provider}/${session.model.id}`;
+		const reserve = () => JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).compaction.modelOverrides?.[key]?.reserveTokens;
 
 		await session.prompt("/smart-compaction apply");
 		expect(errors).toEqual([]);
-		expect(reserve()).not.toBe(16_384);
+		expect(reserve()).toBe(25_001);
+		// The real SettingsManager of pi: a model that is not in the registry keeps the top-level value of the user.
+		const other = { provider: "other", id: "small-32k", contextWindow: 32_768 };
+		expect(pi.SettingsManager.create(dir, dir).getCompactionSettings(other)).toEqual({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 });
 		const applied = notes.filter(([text]) => text.startsWith("Changed: "));
 		expect(applied.map(([text, type]) => [text.split("\n").at(-1), type])).toEqual([["The session reloaded.", "info"]]);
 
 		await session.prompt("/smart-compaction reset");
 		expect(errors).toEqual([]);
-		expect(reserve()).toBe(16_384);
+		expect(reserve()).toBeUndefined();
+		expect(JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).compaction).toEqual({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 });
 		expect(notes.filter(([text]) => text.startsWith("Changed: "))).toHaveLength(2);
 	}, 30_000);
 

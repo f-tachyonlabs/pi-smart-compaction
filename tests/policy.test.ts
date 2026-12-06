@@ -5,7 +5,7 @@ import { join } from "node:path";
 import {
 	DEFAULT_POLICY,
 	type ModelInfo,
-	blockValues,
+	PI_DEFAULTS,
 	buildCompactionBlock,
 	compactionStart,
 	isValidWindow,
@@ -13,9 +13,9 @@ import {
 	mergeModelLists,
 	modelValues,
 	noteValues,
-	ordinaryValues,
 	percentOf,
 	policyWarnings,
+	resolveValue,
 	summaryWordLimit,
 	toolMinimum,
 } from "../lib/policy.ts";
@@ -159,8 +159,8 @@ test("percentOf: whole percent of the window, rounded down", () => {
 	expect(percentOf(3_071, 4_095)).toBe(74);
 });
 
-test("ordinaryValues", () => {
-	expect(ordinaryValues()).toEqual({ reserveTokens: 32_769, keepRecentTokens: 40_000 });
+test("PI_DEFAULTS: the defaults of pi (settings-manager.js)", () => {
+	expect(PI_DEFAULTS).toEqual({ reserveTokens: 16_384, keepRecentTokens: 20_000 });
 });
 
 test("isValidWindow", () => {
@@ -180,17 +180,17 @@ describe("buildCompactionBlock", () => {
 		{ provider: "d", id: "missing" } as unknown as ModelInfo,
 	];
 
-	test("only lists the fields that differ from the ordinary values", () => {
+	test("no top-level values, and each registry model has both fields", () => {
 		expect(buildCompactionBlock(models)).toEqual({
 			enabled: true,
-			reserveTokens: 32_769,
-			keepRecentTokens: 40_000,
 			modelOverrides: {
 				"a/w200k": { reserveTokens: 50_001, keepRecentTokens: 37_500 },
-				"b/w1m": { reserveTokens: 400_001 },
+				"b/w1m": { reserveTokens: 400_001, keepRecentTokens: 40_000 },
 				"c/w128k": { reserveTokens: 32_001, keepRecentTokens: 24_000 },
 			},
 		});
+		const block = buildCompactionBlock(models) as Record<string, unknown>;
+		expect("reserveTokens" in block || "keepRecentTokens" in block).toBe(false);
 	});
 
 	test("is deterministic, with sorted keys", () => {
@@ -212,10 +212,28 @@ test("mergeModelLists: union, and the smallest window on a conflict", () => {
 	expect(r.conflicts).toEqual([{ key: "p/x", windows: [1_000_000, 2_000_000] }]);
 });
 
-test("blockValues: an override field wins, else the ordinary value", () => {
-	const block = buildCompactionBlock([m("b", "w1m", 1_000_000)]);
-	expect(blockValues(block, "b/w1m")).toEqual({ reserveTokens: 400_001, keepRecentTokens: 40_000 });
-	expect(blockValues(block, "zzz/none")).toEqual({ reserveTokens: 32_769, keepRecentTokens: 40_000 });
+describe("resolveValue: the order and the checks of pi (getCompactionTokenSetting)", () => {
+	test("an override field wins, else the top-level field, else the default of pi", () => {
+		const compaction = { reserveTokens: 30_000, modelOverrides: { "b/w1m": { reserveTokens: 400_001 } } };
+		expect(resolveValue(compaction, "b/w1m", "reserveTokens")).toEqual({ value: 400_001 });
+		expect(resolveValue(compaction, "zzz/none", "reserveTokens")).toEqual({ value: 30_000 });
+		expect(resolveValue(compaction, "b/w1m", "keepRecentTokens")).toEqual({ value: 20_000 });
+		expect(resolveValue(undefined, "b/w1m", "reserveTokens")).toEqual({ value: 16_384 });
+	});
+
+	test("an invalid top-level value with a valid override gives the error of pi", () => {
+		const compaction = { reserveTokens: "x", modelOverrides: { "b/w1m": { reserveTokens: 50_001 } } };
+		expect(resolveValue(compaction, "b/w1m", "reserveTokens")).toEqual({ error: 'reserveTokens "x"' });
+	});
+
+	test("an override of null, or an entry that is not an object, gives an error", () => {
+		expect(resolveValue({ reserveTokens: 1_000, modelOverrides: { "a/b": { reserveTokens: null } } }, "a/b", "reserveTokens")).toEqual({
+			error: "reserveTokens null",
+		});
+		expect(resolveValue({ modelOverrides: { "a/b": 5 } }, "a/b", "reserveTokens")).toEqual({ error: 'modelOverrides["a/b"] 5' });
+		expect(resolveValue({ reserveTokens: -1 }, "a/b", "reserveTokens")).toEqual({ error: "reserveTokens -1" });
+		expect(resolveValue({ reserveTokens: 1.5 }, "a/b", "reserveTokens")).toEqual({ error: "reserveTokens 1.5" });
+	});
 });
 
 describe("policyWarnings", () => {
@@ -309,12 +327,39 @@ describe("loadPolicy", () => {
 			writeFileSync(join(d, "config.json"), JSON.stringify(given));
 			return loadPolicy(d).error;
 		};
-		expect(error({ ceilingPercent: 0 })).toContain('"ceilingPercent" must be a number above 0 and not above 100.');
-		expect(error({ maxPercent: 150 })).toContain('"maxPercent" must be a number above 0 and not above 100.');
+		expect(error({ ceilingPercent: 0 })).toContain('"ceilingPercent" must be a number from 10 to 100.');
+		expect(error({ maxPercent: 150 })).toContain('"maxPercent" must be a number from 10 to 100.');
 		expect(error({ noteGrowthFactor: 0.9 })).toContain('"noteGrowthFactor" must be a number that is 1 or more.');
 		expect(error({ notePercents: [15, 15] })).toContain(
 			'"notePercents" must be a list of numbers above 0 and below 100, in ascending order.',
 		);
+	});
+
+	test("ceilingPercent above maxPercent is not valid, and the other keys of the file apply", () => {
+		const d = tmpDir();
+		writeFileSync(join(d, "config.json"), JSON.stringify({ ceilingPercent: 70, maxPercent: 60, keepRecent: 30_000 }));
+		const r = loadPolicy(d);
+		expect(r.policy).toEqual({ ...DEFAULT_POLICY, maxPercent: 60, keepRecent: 30_000 });
+		expect(r.error).toContain('"ceilingPercent" must not be above "maxPercent".');
+		expect(r.error).toEndWith("(SC_POLICY_FILE)");
+	});
+
+	test("maxPercent below the ceilingPercent of the base is not valid", () => {
+		const d = tmpDir();
+		writeFileSync(join(d, "config.json"), JSON.stringify({ maxPercent: 50 }));
+		const r = loadPolicy(d);
+		expect(r.policy).toEqual(DEFAULT_POLICY);
+		expect(r.error).toContain('"maxPercent" must not be below "ceilingPercent".');
+	});
+
+	test("maxPercent or ceilingPercent below 10 is not valid, and the other keys apply", () => {
+		for (const key of ["maxPercent", "ceilingPercent"]) {
+			const d = tmpDir();
+			writeFileSync(join(d, "config.json"), JSON.stringify({ [key]: 5, limit: 150_000 }));
+			const r = loadPolicy(d);
+			expect(r.policy).toEqual({ ...DEFAULT_POLICY, limit: 150_000 });
+			expect(r.error).toContain(`"${key}" must be a number from 10 to 100.`);
+		}
 	});
 
 	test("bad JSON: the defaults and an error that names config.json", () => {

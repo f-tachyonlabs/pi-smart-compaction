@@ -6,7 +6,6 @@ import {
 	type EffectiveCompaction,
 	type ModelInfo,
 	type Policy,
-	blockValues,
 	buildCompactionBlock,
 	compactionStart,
 	isValidWindow,
@@ -14,6 +13,7 @@ import {
 	noteValues,
 	percentOf,
 	policyWarnings,
+	resolveValue,
 	toolMinimum,
 } from "./policy.ts";
 import { newReasoningCounts } from "./reasoning.ts";
@@ -27,11 +27,12 @@ import {
 	oldAbsent,
 	parseSettings,
 	reverseChange,
+	stillApplied,
 	writeChangeFile,
 	writeSettingsChecked,
 } from "./settings-file.ts";
 import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
-import { type OptInState, STATE_FILE, deleteState, mergeStateChanges, readStateChecked, writeState } from "./state.ts";
+import { type OptInState, STATE_FILE, deleteState, mergeStateChanges, needsApplyAgain, readStateChecked, writeState } from "./state.ts";
 import { type SwitchName, switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
@@ -227,11 +228,10 @@ function thresholdLine(ctx: any, before: unknown, after: Record<string, unknown>
 	const key = `${model.provider}/${model.id}`;
 	/** The threshold at one time, or the value that pi cannot read. pi stops with an error on a value that is not a whole number of 0 or more. */
 	const startOf = (compaction: unknown, when: string) => {
-		const block = (compaction && typeof compaction === "object" ? compaction : {}) as any;
-		// pi's defaults apply to a missing field: reserveTokens 16,384.
-		const reserve: unknown = blockValues({ reserveTokens: 16_384, keepRecentTokens: 20_000, ...block, modelOverrides: block.modelOverrides ?? {} }, key).reserveTokens;
-		if (typeof reserve !== "number" || !Number.isSafeInteger(reserve) || reserve < 0) return `pi cannot read reserveTokens ${JSON.stringify(reserve)} ${when}`;
-		return `compaction starts at ${fmt(compactionStart(model.contextWindow, reserve))} tokens ${when}`;
+		// The order and the checks of pi. pi's defaults apply to a missing field: reserveTokens 16,384.
+		const reserve = resolveValue(compaction, key, "reserveTokens");
+		if ("error" in reserve) return `pi cannot read ${reserve.error} ${when}`;
+		return `compaction starts at ${fmt(compactionStart(model.contextWindow, reserve.value))} tokens ${when}`;
 	};
 	const now = startOf(before, "now");
 	const later = startOf(after, "after the change");
@@ -254,7 +254,8 @@ export async function runApply(args: string[], ctx: any, deps: Deps, state: Exte
 		const settings = readSettings(path);
 		const models = listModels(ctx).filter((m) => typeof m.provider === "string" && typeof m.id === "string" && isValidWindow(m.contextWindow));
 		const block = buildCompactionBlock(models, state.policy);
-		const { compaction, changes } = mergeCompaction(settings.compaction, block, models.map((m) => `${m.provider}/${m.id}`));
+		const earlier = previous.state?.changes ?? [];
+		const { compaction, changes } = mergeCompaction(settings.compaction, block, models.map((m) => `${m.provider}/${m.id}`), earlier);
 		const record = (written: Change[]) =>
 			writeState(agentDir, {
 				version: packageVersion(deps),
@@ -306,17 +307,11 @@ export async function runReset(args: string[], ctx: any, deps: Deps, _state: Ext
 		const existed = existsSync(path);
 		const settings = readSettings(path);
 		const current = (settings.compaction ?? {}) as Record<string, any>;
-		/** True when settings.json still holds the value that apply wrote: the same value, or the same absent field. */
-		const stillApplied = (c: Change): boolean => {
-			const entry = c.model === null ? current : current.modelOverrides?.[c.model];
-			const present = !!entry && typeof entry === "object" && c.field in entry;
-			if (c.new === null && !c.newNull) return !present;
-			return present && jsonEqual(entry[c.field], c.new);
-		};
 		const back: Change[] = [];
 		const skipped: string[] = [];
 		for (const c of stateFile.state.changes) {
-			if (stillApplied(c)) back.push(reverseChange(c));
+			// settings.json still holds the value that apply wrote: the same value, or the same absent field.
+			if (stillApplied(current, c)) back.push(reverseChange(c));
 			else skipped.push(`Skipped (changed after apply): ${changeLines([c])[0]}`);
 		}
 		// Print mode has no dialog and no cap: stdout lists each skipped value. The UI shows at most DIALOG_LINES.
@@ -456,8 +451,23 @@ export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[]
 				: `Threshold: ${fmt(start)} tokens. It differs from the policy: run /smart-compaction apply.`,
 		);
 	}
-	return [...lines, ...otherPackagesLines(state)];
+	const again = record.state ? applyAgainLine(deps.getAgentDir(), record.state) : undefined;
+	return [...lines, ...(again ? [again] : []), ...otherPackagesLines(state)];
 }
+
+/** The SC_APPLY_AGAIN text, or undefined. A settings.json that does not parse gives undefined: other lines report it. */
+export function applyAgainLine(agentDir: string, record: OptInState): string | undefined {
+	let settings: Record<string, unknown>;
+	try {
+		settings = readSettings(join(agentDir, "settings.json"));
+	} catch {
+		return undefined;
+	}
+	if (!needsApplyAgain(record, settings.compaction)) return undefined;
+	return scText("SC_APPLY_AGAIN", lowerFirst(CODES.SC_APPLY_AGAIN.meaning), CODES.SC_APPLY_AGAIN.fix);
+}
+
+const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
 /** The hint line about other packages, or nothing. */
 const otherPackagesLines = (state: ExtensionState) =>

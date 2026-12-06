@@ -590,6 +590,18 @@ describe("warnings", () => {
 		expect(notes).toHaveLength(2);
 	});
 
+	test("an opt-in record of 0.1.2 with top-level values that settings.json still holds: one SC_APPLY_AGAIN warning in a session", async () => {
+		const d = tmpDir();
+		writeFileSync(join(d, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 32_769 } }));
+		writeState(d, { version: "0.1.2", time: "t", policy: DEFAULT_POLICY, changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
+		const { pi } = setup({ agentDir: d });
+		const { ctx, notes } = fakeCtx();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("model_select", { model: { ...HAIKU, id: "other" } }, ctx);
+		expect(notes.filter(([text]: [string]) => text.endsWith("(SC_APPLY_AGAIN)"))).toHaveLength(1);
+		expect(notes.map(([, level]: [string, string]) => level)).toEqual(["warning"]);
+	});
+
 	test("a state file that is not valid: one SC_STATE_FILE warning, and no drift warning", async () => {
 		const d = tmpDir();
 		writeFileSync(join(d, "smart-compaction-state.json"), "{ nope");

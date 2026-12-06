@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODES, scText } from "./codes.ts";
-import { POLICY_KEYS, type Policy, parsePolicy } from "./policy.ts";
+import { PARTIAL_APPLIES, POLICY_KEYS, type Policy, parsePolicy } from "./policy.ts";
 import { CACHED_SUMMARY_ENV, REASONING_ENV, SUMMARY_ENV, TRIGGER_ENV } from "./shared.ts";
 
 export type SwitchName = "summary" | "style" | "trigger" | "reasoning" | "cachedSummary";
@@ -94,8 +94,8 @@ export function loadUserConfig(agentDir: string, env: Record<string, string | un
 	const policyPart = Object.fromEntries(Object.entries(given).filter(([key]) => (POLICY_KEYS as string[]).includes(key)));
 	if (Object.keys(policyPart).length > 0) {
 		const parsed = parsePolicy(policyPart, packagePolicy);
-		if (parsed.error === undefined) policy = parsed.policy;
-		else fileWarning(`${parsed.error} The package ignores the policy keys of this file.`);
+		if (parsed.error === undefined || parsed.partial) policy = parsed.policy;
+		if (parsed.error !== undefined) fileWarning(`${parsed.error} ${parsed.partial ? PARTIAL_APPLIES : "The package ignores the policy keys of this file."}`);
 	}
 
 	const switches: Record<string, string> = { ...DEFAULT_SWITCHES };

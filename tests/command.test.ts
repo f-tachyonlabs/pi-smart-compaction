@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { USAGE, cachedSummaryStatusLine, reasoningStatusLine, runDetails, runStatus, triggerStatusLines } from "../lib/command.ts";
 import { register } from "../lib/extension.ts";
-import { DEFAULT_POLICY, type ModelInfo, blockValues, buildCompactionBlock } from "../lib/policy.ts";
+import { DEFAULT_POLICY, type ModelInfo, buildCompactionBlock, resolveValue } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import type { ExtensionState } from "../lib/shared.ts";
 import { DEFAULT_SWITCHES, type SwitchName } from "../lib/switches.ts";
@@ -44,8 +44,14 @@ const fileSettings = (dir: string) => ({
 			} catch {
 				block = undefined;
 			}
-			if (!block) return { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
-			return { enabled: block.enabled !== false, ...blockValues(block, `${model.provider}/${model.id}`) };
+			// The order and the checks of pi: an override field, then the top-level field, then the default. A bad value throws.
+			const key = `${model.provider}/${model.id}`;
+			const value = (field: "reserveTokens" | "keepRecentTokens") => {
+				const r = resolveValue(block, key, field);
+				if ("error" in r) throw new Error(`Invalid compaction setting: ${r.error}`);
+				return r.value;
+			};
+			return { enabled: block?.enabled !== false, reserveTokens: value("reserveTokens"), keepRecentTokens: value("keepRecentTokens") };
 		},
 		getRetrySettings: () => ({}),
 	}),
@@ -288,6 +294,20 @@ describe("short status and details", () => {
 		expect(runStatus(context(same).ctx, deps(same), onState())[1]).toBe("Threshold: 600,000 tokens. It differs from the policy: run /smart-compaction apply.");
 	});
 
+	test("the status after an upgrade from 0.1.2: the threshold of the current model is right, and one line says to run apply", () => {
+		const dir = agentDir(JSON.stringify({ compaction: { ...buildCompactionBlock(MODELS), reserveTokens: 32_769 } }));
+		writeState(dir, { ...OPT_IN, version: "0.1.2", changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
+		const lines = runStatus(context(dir).ctx, deps(dir), onState());
+		expect(lines[1]).toBe("Threshold: 600,000 tokens (60% of the window), smart-compaction policy.");
+		expect(lines[2]).toBe(
+			"smart-compaction: the opt-in record is from an earlier version that wrote top-level values. Models that the registry did not have can get a wrong threshold.\nRun /smart-compaction apply. (SC_APPLY_AGAIN)",
+		);
+		// After the user changed the top-level value, the record does not apply, and the line goes away.
+		const changed = agentDir(JSON.stringify({ compaction: { ...buildCompactionBlock(MODELS), reserveTokens: 20_000 } }));
+		writeState(changed, { ...OPT_IN, version: "0.1.2", changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
+		expect(runStatus(context(changed).ctx, deps(changed), onState())).toHaveLength(2);
+	});
+
 	test("another package: a third line", () => {
 		const dir = agentDir(OLD_SETTINGS);
 		const lines = runStatus(context(dir).ctx, deps(dir), onState({ otherPackages: ["npm:pi-cached-compaction"] }));
@@ -420,6 +440,9 @@ describe("apply and reset", () => {
 	const stateFor = (dir: string) => register(fakePi(), { ...deps(dir), env: {} });
 
 	const OLD = { packages: ["x"], compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 }, theme: "dark" };
+	const HAIKU_KEY = "anthropic/claude-haiku-5-5";
+	/** The reserveTokens override of the current model in settings.json, or undefined. */
+	const haikuReserve = (dir: string) => readJson(settingsPath(dir)).compaction.modelOverrides?.[HAIKU_KEY]?.reserveTokens;
 
 	test("UI, Yes: the write, a backup, a change file, the state file, and one reload", async () => {
 		const dir = agentDir(JSON.stringify(OLD, null, 2));
@@ -427,7 +450,8 @@ describe("apply and reset", () => {
 		const { d } = applyDeps(dir);
 		const lines = await runApply([], ctx, d, stateFor(dir));
 		const settings = readJson(settingsPath(dir));
-		expect(settings.compaction).toEqual({ ...buildCompactionBlock(MODELS), enabled: true });
+		// The top level does not change. Each registry model gets an override with both fields.
+		expect(settings.compaction).toEqual({ ...OLD.compaction, modelOverrides: buildCompactionBlock(MODELS).modelOverrides });
 		expect(Object.keys(settings)).toEqual(["packages", "compaction", "theme"]);
 		expect(backupFiles(dir)).toEqual(["settings.json.20261203-100000.smart-compaction", "settings.json.smart-compaction-changes-20261203-100000.txt"]);
 		expect(confirms).toHaveLength(1);
@@ -436,7 +460,8 @@ describe("apply and reset", () => {
 		expect(state.policy).toEqual(DEFAULT_POLICY);
 		expect(state.version).toBe(VERSION);
 		expect(state.time).toBe(NOW.toISOString());
-		expect(state.changes).toContainEqual({ model: null, field: "reserveTokens", old: 16_384, new: 32_769 });
+		expect(state.changes).toContainEqual({ model: HAIKU_KEY, field: "reserveTokens", old: null, new: 400_001 });
+		expect(state.changes.some((c: any) => c.model === null)).toBe(false);
 		expect(reloads()).toBe(1);
 		expect(lines.join("\n")).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
 		// This fake reload starts no new instance, so the old ctx shows the lines (see the tests of the stale ctx below).
@@ -450,8 +475,8 @@ describe("apply and reset", () => {
 		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
 		const message = confirms[0][1];
 		expect(message).toContain("anthropic/claude-haiku-5-5: compaction starts at 983,617 tokens now, and at 600,000 tokens after the change.");
-		expect(message).toContain("Changes: 3 new, 2 changed, 0 removed.");
-		expect(message).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(message).toContain("Changes: 4 new, 0 changed, 0 removed.");
+		expect(message).not.toContain("(all models)");
 		expect(message).toContain(`Full list: ${join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000.txt")}`);
 	});
 
@@ -476,10 +501,10 @@ describe("apply and reset", () => {
 		const message = confirms[0][1];
 		const valueLines = message.split("\n").filter((line: string) => line.includes(" → "));
 		expect(valueLines).toHaveLength(20);
-		expect(message).toContain("and 1,682 more.");
+		expect(message).toContain("and 1,680 more.");
 		const changeFile = join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000.txt");
 		expect(message).toContain(`Full list: ${changeFile}`);
-		expect(readFileSync(changeFile, "utf8").trim().split("\n")).toHaveLength(1_702);
+		expect(readFileSync(changeFile, "utf8").trim().split("\n")).toHaveLength(3_400);
 	});
 
 	test("no UI and no --yes: no write; stdout has each change and the --yes command, and the exit code stays 0", async () => {
@@ -489,7 +514,7 @@ describe("apply and reset", () => {
 		await runApply([], printContext(dir).ctx, d, stateFor(dir));
 		expect(readFileSync(settingsPath(dir), "utf8")).toBe(text);
 		const printed = out.join("");
-		expect(printed).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(printed).toContain(`${HAIKU_KEY} reserveTokens: absent → 400,001`);
 		expect(printed.trimEnd()).toEndWith("(SC_NEEDS_YES)");
 		expect(printed).toContain("Run /smart-compaction apply --yes to write these changes.");
 		expect([err, exitCodes]).toEqual([[], []]);
@@ -501,8 +526,8 @@ describe("apply and reset", () => {
 		const { d, out } = applyDeps(dir);
 		const p = printContext(dir);
 		await runApply(["--yes"], p.ctx, d, stateFor(dir));
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
-		expect(out.join("")).toContain("(all models) reserveTokens: 16,384 → 32,769");
+		expect(haikuReserve(dir)).toBe(400_001);
+		expect(out.join("")).toContain(`${HAIKU_KEY} reserveTokens: absent → 400,001`);
 		expect(p.reloads()).toBe(0);
 	});
 
@@ -543,6 +568,67 @@ describe("apply and reset", () => {
 		expect(lines.join("\n")).toContain("Backup: none (settings.json did not exist).");
 	});
 
+	test("apply on a fresh file: the top level does not change", async () => {
+		const dir = agentDir(JSON.stringify({ compaction: { reserveTokens: 16_384 } }));
+		const { ctx, confirms } = uiContext(dir);
+		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		const compaction = readJson(settingsPath(dir)).compaction;
+		expect(compaction.reserveTokens).toBe(16_384);
+		expect("keepRecentTokens" in compaction).toBe(false);
+		expect(confirms[0][1]).toContain("Changes: 4 new, 0 changed, 0 removed.");
+	});
+
+	/** settings.json and the state file as apply of 0.1.2 left them, for a start file { compaction: { reserveTokens: 16_384 } }. */
+	function after012(topReserve = 32_769) {
+		const dir = agentDir(
+			JSON.stringify({
+				compaction: {
+					reserveTokens: topReserve,
+					keepRecentTokens: 40_000,
+					modelOverrides: { [HAIKU_KEY]: { reserveTokens: 400_001 }, "a/w200k": { reserveTokens: 50_001, keepRecentTokens: 37_500 } },
+				},
+			}),
+		);
+		const changes = [
+			{ model: null, field: "reserveTokens", old: 16_384, new: 32_769 },
+			{ model: null, field: "keepRecentTokens", old: null, new: 40_000 },
+			{ model: "a/w200k", field: "keepRecentTokens", old: null, new: 37_500 },
+			{ model: "a/w200k", field: "reserveTokens", old: null, new: 50_001 },
+			{ model: HAIKU_KEY, field: "reserveTokens", old: null, new: 400_001 },
+		];
+		writeFileSync(join(dir, STATE_FILE), JSON.stringify({ version: "0.1.2", time: "2026-12-05T10:00:00.000Z", policy: DEFAULT_POLICY, changes }));
+		return dir;
+	}
+
+	test("an apply of 0.1.2, then an apply of 0.1.3: the top level goes back, and reset puts back the values before the first apply", async () => {
+		const dir = after012();
+		const { ctx, confirms } = uiContext(dir);
+		await runApply([], ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction).toEqual({
+			reserveTokens: 16_384,
+			modelOverrides: { [HAIKU_KEY]: { reserveTokens: 400_001, keepRecentTokens: 40_000 }, "a/w200k": { reserveTokens: 50_001, keepRecentTokens: 37_500 } },
+		});
+		const message = confirms[0][1];
+		expect(message).toContain("(all models) reserveTokens: 32,769 → 16,384");
+		expect(message).toContain("(all models) keepRecentTokens: 40,000 → absent");
+		expect(message).toContain("Changes: 1 new, 1 changed, 1 removed.");
+		expect(readState(dir).state.changes.some((c: any) => c.model === null)).toBe(false);
+		await runReset([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		expect(readJson(settingsPath(dir)).compaction).toEqual({ reserveTokens: 16_384 });
+	});
+
+	test("an apply of 0.1.2, a user change of the top level, then an apply of 0.1.3: the user value stays", async () => {
+		const dir = after012(20_000);
+		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		const compaction = readJson(settingsPath(dir)).compaction;
+		expect(compaction.reserveTokens).toBe(20_000);
+		expect("keepRecentTokens" in compaction).toBe(false);
+		expect(readState(dir).state.changes).toContainEqual({ model: null, field: "reserveTokens", old: 16_384, new: 32_769 });
+		const lines = await runReset([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
+		expect(lines).toContain("Skipped (changed after apply): (all models) reserveTokens: 16,384 → 32,769");
+		expect(readJson(settingsPath(dir)).compaction).toEqual({ reserveTokens: 20_000 });
+	});
+
 	test("no change: the up-to-date line, no dialog, and a state file", async () => {
 		const dir = agentDir();
 		const { ctx, confirms, reloads } = uiContext(dir);
@@ -556,11 +642,11 @@ describe("apply and reset", () => {
 	test("a second apply after a policy change keeps the first old value in the state file", async () => {
 		const dir = agentDir(JSON.stringify(OLD));
 		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
-		writeFileSync(join(dir, "smart-compaction.json"), JSON.stringify({ responseReserve: 30_000 }));
+		writeFileSync(join(dir, "smart-compaction.json"), JSON.stringify({ ceilingPercent: 50 }));
 		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
 		const state = readState(dir).state;
-		expect(state.changes.find((c: any) => c.model === null && c.field === "reserveTokens")).toEqual({ model: null, field: "reserveTokens", old: 16_384, new: 30_001 });
-		expect(state.policy.responseReserve).toBe(30_000);
+		expect(state.changes.find((c: any) => c.model === HAIKU_KEY && c.field === "reserveTokens")).toEqual({ model: HAIKU_KEY, field: "reserveTokens", old: null, new: 500_001 });
+		expect(state.policy.ceilingPercent).toBe(50);
 	});
 
 	test("reset after apply: the old values come back, a value that the user changed stays, and the state file goes away", async () => {
@@ -571,14 +657,14 @@ describe("apply and reset", () => {
 		await runApply([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
 		// The user changes one value after apply.
 		const after = readJson(settingsPath(dir));
-		after.compaction.keepRecentTokens = 12_345;
+		after.compaction.modelOverrides["a/w200k"].keepRecentTokens = 12_345;
 		writeFileSync(settingsPath(dir), JSON.stringify(after));
 		const ui = uiContext(dir, { models });
 		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
 		expect(ui.confirms[0][0]).toBe("Reset the smart-compaction threshold?");
 		const back = readJson(settingsPath(dir)).compaction;
-		expect(back).toEqual({ ...original.compaction, keepRecentTokens: 12_345 });
-		expect(lines).toContain("Skipped (changed after apply): (all models) keepRecentTokens: 20,000 → 40,000");
+		expect(back).toEqual({ ...original.compaction, modelOverrides: { ...original.compaction.modelOverrides, "a/w200k": { keepRecentTokens: 12_345 } } });
+		expect(lines).toContain("Skipped (changed after apply): a/w200k keepRecentTokens: absent → 37,500");
 		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
 		expect(ui.reloads()).toBe(1);
 	});
@@ -606,18 +692,18 @@ describe("apply and reset", () => {
 	});
 
 	test("reset puts back an old value that is not a number", async () => {
-		const original = { ...OLD, compaction: { ...OLD.compaction, reserveTokens: "16k" } };
+		const original = { ...OLD, compaction: { ...OLD.compaction, modelOverrides: { [HAIKU_KEY]: { reserveTokens: "16k" } } } };
 		const dir = agentDir(JSON.stringify(original));
 		const first = uiContext(dir);
 		await runApply([], first.ctx, applyDeps(dir).d, stateFor(dir));
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(haikuReserve(dir)).toBe(400_001);
 		// pi stops with an error on a value that is not a whole number. The threshold line says so, and shows no NaN.
 		expect(first.confirms[0][1]).toContain('anthropic/claude-haiku-5-5: pi cannot read reserveTokens "16k" now, and compaction starts at 600,000 tokens after the change.');
 		await runApply([], uiContext(dir).ctx, applyDeps(dir).d, stateFor(dir));
 		const ui = uiContext(dir);
 		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
 		expect(ui.confirms).toHaveLength(1);
-		expect(ui.confirms[0][1]).toContain('(all models) reserveTokens: 32,769 → "16k"');
+		expect(ui.confirms[0][1]).toContain(`${HAIKU_KEY} reserveTokens: 400,001 → "16k"`);
 		expect(ui.confirms[0][1]).toContain('compaction starts at 600,000 tokens now, and pi cannot read reserveTokens "16k" after the change.');
 		expect(first.confirms[0][1] + ui.confirms[0][1]).not.toContain("NaN");
 		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
@@ -626,26 +712,21 @@ describe("apply and reset", () => {
 	test("an explicit null: apply lists it as null and replaces it; reset puts back null, not an absent field", async () => {
 		// pi stops with an error on an explicit null, as on "16k" (settings-manager.js). Thus null is a value, not an absent field.
 		const haiku = "anthropic/claude-haiku-5-5";
-		const original = { ...OLD, compaction: { ...OLD.compaction, reserveTokens: null, modelOverrides: { [haiku]: { keepRecentTokens: null } } } };
+		const original = { ...OLD, compaction: { ...OLD.compaction, modelOverrides: { [haiku]: { reserveTokens: null } } } };
 		const dir = agentDir(JSON.stringify(original));
 		const first = uiContext(dir);
 		await runApply([], first.ctx, applyDeps(dir).d, stateFor(dir));
 		const applied = readJson(settingsPath(dir)).compaction;
-		expect(applied.reserveTokens).toBe(32_769);
-		// The policy wants no keepRecentTokens override for this model, so apply deletes the null.
-		expect(applied.modelOverrides[haiku]).toEqual({ reserveTokens: 400_001 });
+		expect(applied.reserveTokens).toBe(16_384);
+		expect(applied.modelOverrides[haiku]).toEqual({ reserveTokens: 400_001, keepRecentTokens: 40_000 });
 		const message = first.confirms[0][1];
-		expect(message).toContain("(all models) reserveTokens: null → 32,769");
-		expect(message).toContain(`${haiku} keepRecentTokens: null → absent`);
-		expect(message).toContain("Changes: 3 new, 2 changed, 1 removed.");
+		expect(message).toContain(`${haiku} reserveTokens: null → 400,001`);
+		expect(message).toContain("Changes: 3 new, 1 changed, 0 removed.");
 		expect(message).toContain("pi cannot read reserveTokens null now, and compaction starts at 600,000 tokens after the change.");
 		const ui = uiContext(dir);
 		await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
-		expect(ui.confirms[0][1]).toContain("(all models) reserveTokens: 32,769 → null");
-		// The dialog counts a new value (absent → null) and lists only existing values. The change file has each line.
-		expect(ui.confirms[0][1]).toContain("Changes: 1 new, 2 changed, 3 removed.");
-		const changeFile = join(dir, "backups", "settings.json.smart-compaction-changes-20261203-100000-2.txt");
-		expect(readFileSync(changeFile, "utf8")).toContain(`${haiku} keepRecentTokens: absent → null`);
+		expect(ui.confirms[0][1]).toContain(`${haiku} reserveTokens: 400,001 → null`);
+		expect(ui.confirms[0][1]).toContain("Changes: 0 new, 1 changed, 3 removed.");
 		expect(ui.confirms[0][1]).toContain("pi cannot read reserveTokens null after the change.");
 		expect(readJson(settingsPath(dir)).compaction).toEqual(original.compaction);
 	});
@@ -663,19 +744,20 @@ describe("apply and reset", () => {
 		const models = [m("p", "small", 100_000)].map((x) => ({ ...x, api: "x", name: x.id }));
 		await runApply([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
 		const after = readJson(settingsPath(dir));
-		// apply removed nothing here; the user then writes null where apply wrote a number.
-		after.compaction.keepRecentTokens = null;
+		// The user writes null where apply wrote a number.
+		const written = after.compaction.modelOverrides["p/small"].keepRecentTokens;
+		after.compaction.modelOverrides["p/small"].keepRecentTokens = null;
 		writeFileSync(settingsPath(dir), JSON.stringify(after));
 		const lines = await runReset([], uiContext(dir, { models }).ctx, applyDeps(dir).d, stateFor(dir));
-		expect(lines).toContain("Skipped (changed after apply): (all models) keepRecentTokens: 20,000 → 40,000");
-		expect(readJson(settingsPath(dir)).compaction.keepRecentTokens).toBeNull();
+		expect(lines).toContain(`Skipped (changed after apply): p/small keepRecentTokens: absent → ${written.toLocaleString("en-US")}`);
+		expect(readJson(settingsPath(dir)).compaction.modelOverrides["p/small"]).toEqual({ keepRecentTokens: null });
 	});
 
 	test("print mode, reset --yes: stdout lists each skipped value one time, with no cap", async () => {
 		const { dir, apply } = skippedSetup(manyModels);
 		await apply();
 		const after = readJson(settingsPath(dir));
-		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key] = { reserveTokens: 1, keepRecentTokens: 2 };
+		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key].reserveTokens = 1;
 		writeFileSync(settingsPath(dir), JSON.stringify(after));
 		const { d, out } = applyDeps(dir);
 		const p = printContext(dir);
@@ -685,7 +767,7 @@ describe("apply and reset", () => {
 		expect(printed.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(30);
 		expect(new Set(printed.filter((line: string) => line.startsWith("Skipped"))).size).toBe(30);
 		expect(printed.some((line: string) => line.startsWith("and ") && line.endsWith(" more."))).toBe(false);
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(16_384);
+		expect(readJson(settingsPath(dir)).compaction.modelOverrides["p/m00"]).toEqual({ reserveTokens: 1 });
 	});
 
 	test("print mode, reset with nothing to put back: stdout lists each skipped value, with no cap", async () => {
@@ -697,7 +779,7 @@ describe("apply and reset", () => {
 		const { d, out } = applyDeps(dir);
 		await runReset(["--yes"], printContext(dir).ctx, d, stateFor(dir));
 		const printed = out.join("").split("\n");
-		expect(printed.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(32);
+		expect(printed.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(60);
 		expect(printed.some((line: string) => line.startsWith("and ") && line.endsWith(" more."))).toBe(false);
 	});
 
@@ -708,11 +790,11 @@ describe("apply and reset", () => {
 	}
 	const manyModels = Array.from({ length: 30 }, (_, i) => ({ provider: "p", id: `m${String(i).padStart(2, "0")}`, contextWindow: 1_000_000, api: "x", name: "x" }));
 
-	test("reset with 30 skipped values and two values to put back: at most 20 skipped lines, and the change file has each one", async () => {
+	test("reset with 30 skipped values and 30 values to put back: at most 20 skipped lines, and the change file has each one", async () => {
 		const { dir, apply } = skippedSetup(manyModels);
 		await apply();
 		const after = readJson(settingsPath(dir));
-		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key] = { reserveTokens: 1, keepRecentTokens: 2 };
+		for (const key of Object.keys(after.compaction.modelOverrides)) after.compaction.modelOverrides[key].reserveTokens = 1;
 		writeFileSync(settingsPath(dir), JSON.stringify(after));
 		const ui = uiContext(dir, { models: manyModels });
 		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
@@ -727,7 +809,7 @@ describe("apply and reset", () => {
 		expect(fileLines.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(30);
 	});
 
-	test("reset with 32 skipped values and nothing to put back: at most 20 skipped lines, the path of the full list, and no state file", async () => {
+	test("reset with 60 skipped values and nothing to put back: at most 20 skipped lines, the path of the full list, and no state file", async () => {
 		const { dir, apply } = skippedSetup(manyModels);
 		await apply();
 		const after = readJson(settingsPath(dir));
@@ -737,9 +819,9 @@ describe("apply and reset", () => {
 		const lines = await runReset([], ui.ctx, applyDeps(dir).d, stateFor(dir));
 		expect(ui.confirms).toEqual([]);
 		expect(lines.filter((line: string) => line.startsWith("Skipped"))).toHaveLength(20);
-		expect(lines).toContain("and 12 more.");
+		expect(lines).toContain("and 40 more.");
 		const full = lines.find((line: string) => line.startsWith("Full list: ")) as string;
-		expect(readFileSync(full.slice("Full list: ".length), "utf8").trim().split("\n")).toHaveLength(32);
+		expect(readFileSync(full.slice("Full list: ".length), "utf8").trim().split("\n")).toHaveLength(60);
 		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
 	});
 
@@ -784,7 +866,7 @@ describe("apply and reset", () => {
 			const r = reloadingContext(dir);
 			const run = sub === "apply" ? runApply : runReset;
 			const lines = await run([], r.ctx, applyDeps(dir).d, stateFor(dir));
-			expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(sub === "apply" ? 32_769 : 16_384);
+			expect(haikuReserve(dir)).toBe(sub === "apply" ? 400_001 : undefined);
 			expect(r.old.notes).toEqual([]);
 			const shown = r.after.notes.filter(([text]) => text.includes("Changed: "));
 			expect(shown).toHaveLength(1);
@@ -802,7 +884,7 @@ describe("apply and reset", () => {
 			r.makeStale();
 		};
 		const lines = await runApply([], r.ctx, applyDeps(dir).d, stateFor(dir));
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(haikuReserve(dir)).toBe(400_001);
 		const shown = r.old.notes.filter(([text]) => text.includes("Changed: "));
 		expect(shown).toHaveLength(1);
 		expect(shown[0][1]).toBe("info");
@@ -827,7 +909,7 @@ describe("apply and reset", () => {
 		mkdirSync(join(dir, `.${STATE_FILE}.tmp-${process.pid}`));
 		const r = reloadingContext(dir);
 		const lines = await runApply([], r.ctx, applyDeps(dir).d, stateFor(dir));
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(haikuReserve(dir)).toBe(400_001);
 		expect(existsSync(join(dir, STATE_FILE))).toBe(false);
 		const text = lines.join("\n");
 		expect(text).toContain(`Backup: ${join(dir, "backups", "settings.json.20261203-100000.smart-compaction")}.`);
@@ -849,9 +931,9 @@ describe("apply and reset", () => {
 		const { d, out } = applyDeps(dir);
 		register(pi, { ...d, env: {} });
 		await pi.commands["smart-compaction"].handler("apply --yes", printContext(dir).ctx);
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(32_769);
+		expect(haikuReserve(dir)).toBe(400_001);
 		await pi.commands["smart-compaction"].handler("reset --yes", printContext(dir).ctx);
-		expect(readJson(settingsPath(dir)).compaction.reserveTokens).toBe(16_384);
+		expect(haikuReserve(dir)).toBeUndefined();
 		await pi.commands["smart-compaction"].handler("apply --force", printContext(dir).ctx);
 		expect(out.at(-1)).toBe(`${USAGE}\n`);
 	});

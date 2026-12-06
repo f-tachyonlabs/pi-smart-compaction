@@ -34,7 +34,7 @@ The threshold is the only part that changes a file. Run:
 /smart-compaction apply
 ```
 
-1. The command computes the policy values (`reserveTokens` and `keepRecentTokens`) for each model of the pi model list.
+1. The command computes the policy values (`reserveTokens` and `keepRecentTokens`) for each model of the pi model list. It writes both values as an override for each model (`compaction.modelOverrides`). It does not change the top-level `reserveTokens` and `keepRecentTokens`, so a model that is not in the list keeps your value or the pi default.
 2. It shows a dialog with the threshold of the current model before and after, the counts of new, changed, and removed values, and the first 20 values that change. The full list goes to `<agent dir>/backups/settings.json.smart-compaction-changes-<time>.txt`.
 3. If you select Yes, it writes `settings.json` with a backup (`<agent dir>/backups/settings.json.<time>.smart-compaction`), and records the change in `<agent dir>/smart-compaction-state.json`. Then the session reloads, and the result shows after the reload.
 
@@ -45,6 +45,8 @@ In print mode (`pi -p`), there is no dialog. The command prints the changes and 
 The `<agent dir>` is `~/.pi/agent`, or the folder of `PI_CODING_AGENT_DIR`. If you use more than one agent folder, run `apply` in each.
 
 A model that you add later has no policy values. The status then tells you to run `apply` again.
+
+Version 0.1.2 and earlier wrote top-level values too. If you ran `apply` with such a version, run it again: it puts back the top-level values that you had before (if you did not change them since), and writes the overrides. Until then, the status and one warning in each session show `SC_APPLY_AGAIN`.
 
 To undo the opt-in, run `/smart-compaction reset`. It puts back each old value that `apply` changed, and keeps each value that you changed after `apply`. It lists the values that it keeps (the first 20 in the dialog; print mode and the change file list all of them). An explicit `null` in `settings.json` counts as a value: `reset` puts back `null`, not an absent field. It uses the same dialog, backup, and `--yes` rule as `apply`. Then it deletes the state file.
 
@@ -129,13 +131,13 @@ The file can also change the policy keys of `config.json`. Example:
 | `smallWindowReserveFraction` | 0.25 | The reserve fraction for a small window. |
 | `keepRecent` | 40000 | The recent tokens that a compaction keeps as they are. |
 | `keepRecentMaxFraction` | 0.25 | The largest fraction of the threshold that a compaction keeps as it is. |
-| `ceilingPercent` | 60 | The threshold, in percent of the window. |
-| `maxPercent` | 75 | No threshold goes above this percent of the window. |
+| `ceilingPercent` | 60 | The threshold, in percent of the window. From 10 to 100, and not above `maxPercent`. |
+| `maxPercent` | 75 | No threshold goes above this percent of the window. From 10 to 100. |
 | `notePercents` | [15, 25, 40] | The context notes, in percent of the window. |
 | `noteFloor` | 90000 | No context note goes below this value, in tokens. |
 | `noteGrowthFactor` | 1.5 | After a compaction, a note counts only if it is at least this factor times the first size. |
 
-A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package value applies. After a change of a policy key, run `/smart-compaction apply` again.
+A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package value applies. For a bad `ceilingPercent` or `maxPercent`, only that key gets the package value; the other keys of the file apply. After a change of a policy key, run `/smart-compaction apply` again.
 
 ## How it works
 
@@ -229,6 +231,7 @@ Each warning and each stop of the package ends with a code. The last line gives 
 | SC_TEXT_FILE | A text file of the package is missing or not valid. | Install the package again. The built-in text applies. |
 | SC_DRIFT | After the opt-in, the threshold of a model differs from the policy. | Run /smart-compaction apply. If a trusted project sets this value, change it there. |
 | SC_POLICY_CHANGED | The policy changed after the last apply. | Run /smart-compaction apply. |
+| SC_APPLY_AGAIN | The opt-in record is from an earlier version that wrote top-level values. Models that the registry did not have can get a wrong threshold. | Run /smart-compaction apply. |
 | SC_COMPACTION_OFF | After the opt-in, automatic compaction is off. | Set compaction.enabled to true in settings.json, or delete the key. |
 | SC_WINDOW_SMALL | The window of the model is too small for the system prompt. | Use a model with a larger window. |
 | SC_CONFLICT | Another extension owns the compact_context tool. | Remove one of the two packages, then run /reload. |

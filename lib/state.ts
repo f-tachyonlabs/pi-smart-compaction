@@ -5,9 +5,17 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { CODES, ScError } from "./codes.ts";
 import type { Policy } from "./policy.ts";
-import { type Change, isNoChange } from "./settings-file.ts";
+import { type Change, isNoChange, stillApplied } from "./settings-file.ts";
 
 export const STATE_FILE = "smart-compaction-state.json";
+
+/**
+ * True when an apply of 0.1.2 or earlier wrote a top-level value that the compaction object still holds. Since 0.1.3, apply
+ * writes no top-level values and puts these values back, so the user must run apply again.
+ */
+export function needsApplyAgain(state: { changes: readonly Change[] }, compaction: unknown): boolean {
+	return state.changes.some((c) => c.model === null && stillApplied(compaction, c));
+}
 
 export interface OptInState {
 	/** The version of the package at the last apply. */

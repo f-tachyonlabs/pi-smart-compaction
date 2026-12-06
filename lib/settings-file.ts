@@ -78,15 +78,35 @@ const fieldValue = (entry: unknown, field: ChangeField): { value: ChangeValue; i
 };
 
 /**
+ * True when the compaction object still holds the value that change c wrote: the same value, or the same absent field.
+ * An explicit null counts as a value.
+ */
+export function stillApplied(current: unknown, c: Change): boolean {
+	const base = isObject(current) ? current : {};
+	const overrides = isObject(base.modelOverrides) ? base.modelOverrides : {};
+	const entry = c.model === null ? base : overrides[c.model];
+	const present = isObject(entry) && c.field in entry;
+	if (newAbsent(c)) return !present;
+	return present && jsonEqual((entry as Json)[c.field], c.new);
+}
+
+/**
  * The changes that put the policy block into the current compaction object, and the result.
- * - The top-level reserveTokens and keepRecentTokens get the values of the block.
+ * - The top-level reserveTokens and keepRecentTokens belong to the user. They change only through earlier: for each record
+ *   of an earlier apply with model null whose value the object still holds, the old value of the record comes back (or the
+ *   field goes away). A value that the user changed after that apply stays.
  * - For each key of block.modelOverrides and each registry key, only these two fields change: they get the value of the
  *   block, or go away when the block has no value. An entry that becomes empty goes away.
  * - enabled stays as it is, and the merge never adds it. All other keys, other models, and other fields stay.
  * - A field counts as a change only when the value differs.
  * The order: the top-level fields, then the models in sorted order.
  */
-export function mergeCompaction(current: unknown, block: CompactionBlock, registryKeys: readonly string[]): { compaction: Json; changes: Change[] } {
+export function mergeCompaction(
+	current: unknown,
+	block: CompactionBlock,
+	registryKeys: readonly string[],
+	earlier: readonly Change[] = [],
+): { compaction: Json; changes: Change[] } {
 	const base = isObject(current) ? current : {};
 	const overrides = isObject(base.modelOverrides) ? base.modelOverrides : {};
 	const changes: Change[] = [];
@@ -95,7 +115,11 @@ export function mergeCompaction(current: unknown, block: CompactionBlock, regist
 		const change: Change = { model, field, old: old.value, new: next, ...(old.isNull && { oldNull: true as const }) };
 		if (!isNoChange(change)) changes.push(change);
 	};
-	for (const field of FIELDS) add(null, field, fieldValue(base, field), block[field]);
+	for (const field of FIELDS) {
+		const record = earlier.find((c) => c.model === null && c.field === field);
+		// The object still holds record.new, so the reverse change starts from the current value.
+		if (record && stillApplied(base, record) && !isNoChange(record)) changes.push(reverseChange(record));
+	}
 	const keys = [...new Set([...Object.keys(block.modelOverrides), ...registryKeys])].sort();
 	for (const key of keys) {
 		const wanted = block.modelOverrides[key];
