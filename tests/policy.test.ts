@@ -344,12 +344,18 @@ describe("loadPolicy", () => {
 		expect(r.error).toEndWith("(SC_POLICY_FILE)");
 	});
 
-	test("maxPercent below the ceilingPercent of the base is not valid", () => {
+	test("a maxPercent alone below the ceilingPercent of the base is valid: it caps the threshold, as in 0.1.2", () => {
 		const d = tmpDir();
 		writeFileSync(join(d, "config.json"), JSON.stringify({ maxPercent: 50 }));
 		const r = loadPolicy(d);
-		expect(r.policy).toEqual(DEFAULT_POLICY);
-		expect(r.error).toContain('"maxPercent" must not be below "ceilingPercent".');
+		expect(r).toEqual({ policy: { ...DEFAULT_POLICY, maxPercent: 50 } });
+		expect(modelValues(1_000_000, r.policy).threshold).toBe(500_000);
+		// Both keys, and the ceiling above the maximum: the ceiling gets the package value, and the maximum of the file stays.
+		writeFileSync(join(d, "config.json"), JSON.stringify({ ceilingPercent: 70, maxPercent: 50 }));
+		const both = loadPolicy(d);
+		expect(both.policy).toEqual({ ...DEFAULT_POLICY, maxPercent: 50 });
+		expect(both.error).toContain('"ceilingPercent" must not be above "maxPercent".');
+		expect(modelValues(1_000_000, both.policy).threshold).toBe(500_000);
 	});
 
 	test("maxPercent or ceilingPercent below 10 is not valid, and the other keys apply", () => {

@@ -132,7 +132,7 @@ The file can also change the policy keys of `config.json`. Example:
 | `keepRecent` | 40000 | The recent tokens that a compaction keeps as they are. |
 | `keepRecentMaxFraction` | 0.25 | The largest fraction of the threshold that a compaction keeps as it is. |
 | `ceilingPercent` | 60 | The threshold, in percent of the window. From 10 to 100, and not above `maxPercent`. |
-| `maxPercent` | 75 | No threshold goes above this percent of the window. From 10 to 100. |
+| `maxPercent` | 75 | No threshold goes above this percent of the window. From 10 to 100. A value below `ceilingPercent` caps the threshold. |
 | `notePercents` | [15, 25, 40] | The context notes, in percent of the window. |
 | `noteFloor` | 90000 | No context note goes below this value, in tokens. |
 | `noteGrowthFactor` | 1.5 | After a compaction, a note counts only if it is at least this factor times the first size. |

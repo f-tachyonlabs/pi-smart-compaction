@@ -162,14 +162,11 @@ export function parsePolicy(raw: unknown, base: Policy): { policy: Policy; error
 		}
 		policy[key] = value;
 	}
-	// The ceiling above the maximum has no effect, so it is a mistake in the file.
-	if (policy.ceilingPercent > policy.maxPercent && given.ceilingPercent !== undefined && policy.ceilingPercent !== base.ceilingPercent) {
+	// A ceiling of the file above the maximum has no effect, so it is a mistake in the file: the ceiling gets the base value.
+	// A maximum below the ceiling of the base is valid. It caps the threshold (modelValues takes the minimum), as in 0.1.2.
+	if (given.ceilingPercent !== undefined && policy.ceilingPercent > policy.maxPercent) {
 		percentErrors.push('"ceilingPercent" must not be above "maxPercent".');
 		policy.ceilingPercent = base.ceilingPercent;
-	}
-	if (policy.ceilingPercent > policy.maxPercent) {
-		percentErrors.push('"maxPercent" must not be below "ceilingPercent".');
-		policy.maxPercent = base.maxPercent;
 	}
 	const notePercents = given.notePercents;
 	if (notePercents !== undefined) {
