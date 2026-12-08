@@ -16,6 +16,7 @@ Each entry starts with "What changes for you": the steps that you must do after 
 - To turn the prune on, add `"prune": "on"` (or `"prune": "test"`) to `<agent dir>/smart-compaction.json`, or set `PI_SMART_COMPACTION_PRUNE=on`. Then run `/reload`, and run `/smart-compaction`. See "Prune old tool output (off by default)" in the README.
 - The status of `/smart-compaction` has one more line: `Prune: off.` (or the prune mode and the counts of this session).
 - If you go back to 0.1.x after a prune, the placeholders stay in the sessions, but `recall_output` is not available. The model then cannot get the pruned output back. It can run the tool call again.
+- Before you go back to 0.1.x, remove the `prune` key and the prune rules from `smart-compaction.json`. Else 0.1.x shows an `SC_POLICY_FILE` warning (unknown key) in each session.
 
 ### Added
 

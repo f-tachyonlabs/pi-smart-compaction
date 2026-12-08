@@ -111,6 +111,8 @@ Each item of `compactionsDetail`:
 
 **Window.** The part of a branch between two compactions. The tool finds the window of each entry from the `parentId` chain, not from the order of the file. A file can hold several branches. The arm of a window comes from its first arm record (`smart-compaction:prune-arm`): `on`, `off`, or `none` when the window has no arm record.
 
+**Fork and clone files.** A fork or a clone copies the entries before the fork into a new session file, with the same ids. The report reads each file, so it counts these entries (requests, prune records, and windows) one time in each file.
+
 **Cold request (D5).** A request is cold when its cache write is 50% or more of its context (input + cache read + cache write). The tool cannot see the cache lifetime of each request, so the idle cause uses 330 s: the 5-minute cache plus the 30 s margin.
 
 The lines of the report, in order:

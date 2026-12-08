@@ -22,7 +22,7 @@ The tests use the pi of `node_modules`. To test with another pi, set `PI_PACKAGE
 - Each change of behavior needs a test. Write the test first, and see it fail.
 - A new warning or stop needs a code in `lib/codes.ts` and a row in the Errors table of `README.md`. A test checks both.
 - If you change a text that the README shows, change the README sample too. A test compares them.
-- Run `bun run check` before a pull request. CI runs the same checks on Linux, macOS, and Windows.
+- Run `bun run check` before a pull request. It runs the tests, the privacy scan, and the prune check. CI runs the tests on Linux, macOS, and Windows. The prune check runs in the Linux load job, on pi 1.7.0 and on the newest pi. On Windows, `bun run check` needs git, tar, and the permission to make a symbolic link.
 - Add an entry to `CHANGELOG.md`. Start with "What changes for you".
 
 ## Privacy
