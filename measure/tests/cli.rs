@@ -139,7 +139,7 @@ fn without_a_path_the_tool_reads_the_session_dir_variable() {
     assert_eq!(
         first,
         format!(
-            "Sessions: 2 files in {}. Compactions: 3.",
+            "Sessions: 3 files in {}. Compactions: 5.",
             fixtures().display()
         )
     );

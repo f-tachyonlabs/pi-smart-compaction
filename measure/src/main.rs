@@ -13,7 +13,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use pi_compaction_measure::compaction::{compaction_values, tool_call_values, CompactionValues};
 use pi_compaction_measure::groups::group_values;
-use pi_compaction_measure::output::{session_json, table};
+use pi_compaction_measure::output::{prune_json, prune_text, session_json, table};
+use pi_compaction_measure::prune::{report, SessionPrune};
 use pi_compaction_measure::reader::read_session;
 use pi_compaction_measure::session::session_values;
 
@@ -32,6 +33,10 @@ struct Args {
     /// Use only the compactions on this day or earlier (YYYY-MM-DD).
     #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
     until: Option<String>,
+    /// Give only the prune report (windows, cold requests, prunes) and no compaction table. --since and --until then select
+    /// the windows by the time of their first entry. With --json: one JSON object.
+    #[arg(long)]
+    prune: bool,
     /// Session files, or folders to search for *.jsonl files. The default is PI_CODING_AGENT_SESSION_DIR, else the sessions
     /// folder of the pi agent directory (PI_CODING_AGENT_DIR, else ~/.pi/agent).
     paths: Vec<PathBuf>,
@@ -178,12 +183,12 @@ fn settings_session_dir(agent: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The time of a compaction is in the range of --since and --until. Without a time, it is in the range only without a range.
-fn in_range(c: &CompactionValues, since: Option<&str>, until: Option<&str>) -> bool {
+/// The time is in the range of --since and --until. Without a time, it is in the range only without a range.
+fn in_range(time: Option<&str>, since: Option<&str>, until: Option<&str>) -> bool {
     if since.is_none() && until.is_none() {
         return true;
     }
-    let Some(time) = c.time.as_deref() else {
+    let Some(time) = time else {
         return false;
     };
     since.is_none_or(|s| time >= s)
@@ -235,6 +240,7 @@ fn main() -> ExitCode {
 
     let mut stdout = io::stdout().lock();
     let mut sessions = Vec::new();
+    let mut prunes: Vec<SessionPrune> = Vec::new();
     let mut unread = 0;
     for file in &files {
         let name = file.file_name().map_or_else(
@@ -259,9 +265,26 @@ fn main() -> ExitCode {
                 "skipped {skipped} {lines} not valid JSON in {name}."
             ));
         }
+        if args.prune {
+            let keep = |w: &pi_compaction_measure::prune::Window| {
+                in_range(
+                    w.first_time.as_deref(),
+                    args.since.as_deref(),
+                    args.until.as_deref(),
+                )
+            };
+            prunes.push(SessionPrune::new(recs, prunes.len(), keep));
+            continue;
+        }
         let compactions: Vec<CompactionValues> = compaction_values(&recs)
             .into_iter()
-            .filter(|c| in_range(c, args.since.as_deref(), args.until.as_deref()))
+            .filter(|c| {
+                in_range(
+                    c.time.as_deref(),
+                    args.since.as_deref(),
+                    args.until.as_deref(),
+                )
+            })
             .collect();
         if args.json {
             let line = session_json(
@@ -280,6 +303,16 @@ fn main() -> ExitCode {
     if unread == files.len() {
         eprintln!("No session file could be read. Check the permissions of the files. (SC_MEASURE_NO_SESSIONS)");
         return ExitCode::from(2);
+    }
+    if args.prune {
+        let r = report(&prunes);
+        // A closed stdout (for example "| head") is not an error.
+        let _ = if args.json {
+            writeln!(stdout, "{}", prune_json(&r))
+        } else {
+            write!(stdout, "{}", prune_text(&r))
+        };
+        return ExitCode::SUCCESS;
     }
     if args.json {
         return ExitCode::SUCCESS;

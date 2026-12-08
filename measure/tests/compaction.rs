@@ -190,7 +190,7 @@ mod built {
             id: id.map(str::to_owned),
             name: "read".to_owned(),
             path: path.map(str::to_owned),
-            keep: None,
+            ..ToolCall::default()
         }
     }
 
@@ -229,8 +229,8 @@ mod built {
         let compact = ToolCall {
             id: None,
             name: "compact_context".to_owned(),
-            path: None,
             keep: Some("k".to_owned()),
+            ..ToolCall::default()
         };
         let recs = vec![
             assistant("a1", vec![compact]),

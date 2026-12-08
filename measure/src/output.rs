@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::compaction::{CompactionValues, ToolCallValues};
 use crate::groups::{group_of, GroupValues};
+use crate::prune::{CauseCount, PruneReport, IDLE_SECONDS};
 use crate::session::SessionValues;
 
 /// The note under the table.
@@ -22,6 +23,44 @@ pub fn thousands(value: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// The lines of a table: the head and the rows. The first column aligns left, the other columns align right, with 2 spaces
+/// between the columns and no space at the end of a line.
+fn columns(head: &[&str], rows: Vec<Vec<String>>) -> String {
+    let widths: Vec<usize> = (0..head.len())
+        .map(|i| {
+            rows.iter()
+                .map(|r| r[i].len())
+                .chain([head[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |cells: Vec<String>| {
+        let parts: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                if i == 0 {
+                    format!("{cell:<w$}", w = widths[i])
+                } else {
+                    format!("{cell:>w$}", w = widths[i])
+                }
+            })
+            .collect();
+        format!("{}\n", parts.join("  ").trim_end())
+    };
+    let mut out = line(head.iter().map(|h| h.to_string()).collect());
+    for row in rows {
+        out.push_str(&line(row));
+    }
+    out
+}
+
+/// A cost with a "$" and 2 decimals.
+fn money(value: f64) -> String {
+    format!("${value:.2}")
 }
 
 /// The table of the groups: the header line, an empty line, the columns, and the note. Without groups, one line says so.
@@ -69,33 +108,7 @@ pub fn table(groups: &[GroupValues], header: &str) -> String {
             ]
         })
         .collect();
-    let widths: Vec<usize> = (0..head.len())
-        .map(|i| {
-            rows.iter()
-                .map(|r| r[i].len())
-                .chain([head[i].len()])
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let line = |cells: Vec<String>| {
-        let parts: Vec<String> = cells
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| {
-                if i == 0 {
-                    format!("{cell:<w$}", w = widths[i])
-                } else {
-                    format!("{cell:>w$}", w = widths[i])
-                }
-            })
-            .collect();
-        format!("{}\n", parts.join("  ").trim_end())
-    };
-    out.push_str(&line(head.iter().map(|h| h.to_string()).collect()));
-    for row in rows {
-        out.push_str(&line(row));
-    }
+    out.push_str(&columns(&head, rows));
     out.push('\n');
     out.push_str(REREADS_NOTE);
     out.push('\n');
@@ -164,5 +177,114 @@ pub fn session_json(
             "group": group_of(x),
             "cachedAttemptReason": x.cached_attempt_reason,
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// The text of the prune report.
+pub fn prune_text(r: &PruneReport) -> String {
+    let count = |arm: &str| {
+        r.rows
+            .iter()
+            .find(|x| x.arm == arm)
+            .map_or(0, |x| x.windows)
+    };
+    let mut out = format!(
+        "Prune report: {} sessions, {} windows (on {}, off {}, none {}).\n\n",
+        thousands(r.sessions as u64),
+        thousands(r.windows as u64),
+        thousands(count("on") as u64),
+        thousands(count("off") as u64),
+        thousands(count("none") as u64),
+    );
+    let head = [
+        "Arm",
+        "Windows",
+        "Requests",
+        "Mean context",
+        "Request cost",
+        "Warm-ping cost",
+    ];
+    let rows: Vec<Vec<String>> = r
+        .rows
+        .iter()
+        .map(|x| {
+            vec![
+                x.arm.to_owned(),
+                thousands(x.windows as u64),
+                thousands(x.requests as u64),
+                x.mean_context
+                    .map_or("-".to_owned(), |c| thousands(c.round() as u64)),
+                money(x.request_cost),
+                money(x.warm_cost),
+            ]
+        })
+        .collect();
+    out.push_str(&columns(&head, rows));
+    out.push('\n');
+    let cause = |c: &CauseCount| format!("{} ({})", thousands(c.count as u64), money(c.cost));
+    out.push_str(&format!(
+        "Cold requests: post-compaction {}, idle {}, other {}. Idle means more than {IDLE_SECONDS} s since the last request or warm ping.\n",
+        cause(&r.cold.post_compaction),
+        cause(&r.cold.idle),
+        cause(&r.cold.other),
+    ));
+    out.push_str(&format!(
+        "Prunes: {} records, {} items, {} characters (compaction {}, idle {}). Shadow: {} records, {} items.\n",
+        thousands(r.prunes.records as u64),
+        thousands(r.prunes.items as u64),
+        thousands(r.prunes.chars),
+        thousands(r.prunes.compaction as u64),
+        thousands(r.prunes.idle as u64),
+        thousands(r.shadow.records as u64),
+        thousands(r.shadow.items as u64),
+    ));
+    out.push_str(&format!(
+        "Wrong cold guesses: {} of {} prune requests (cache write below 50% of the context).\n",
+        thousands(r.wrong_guesses as u64),
+        thousands(r.prune_requests as u64),
+    ));
+    out
+}
+
+/// The JSON object of the prune report, with the same values as the text.
+pub fn prune_json(r: &PruneReport) -> Value {
+    let cause = |c: &CauseCount| json!({ "count": c.count, "cost": c.cost });
+    let count = |arm: &str| {
+        r.rows
+            .iter()
+            .find(|x| x.arm == arm)
+            .map_or(0, |x| x.windows)
+    };
+    json!({
+        "sessions": r.sessions,
+        "windows": {
+            "count": r.windows,
+            "on": count("on"),
+            "off": count("off"),
+            "none": count("none"),
+            "rows": r.rows.iter().map(|x| json!({
+                "arm": x.arm,
+                "windows": x.windows,
+                "requests": x.requests,
+                "meanContext": x.mean_context,
+                "requestCost": x.request_cost,
+                "warmPingCost": x.warm_cost,
+            })).collect::<Vec<_>>(),
+        },
+        "coldRequests": {
+            "idleSeconds": number(IDLE_SECONDS),
+            "postCompaction": cause(&r.cold.post_compaction),
+            "idle": cause(&r.cold.idle),
+            "other": cause(&r.cold.other),
+        },
+        "prunes": {
+            "records": r.prunes.records,
+            "items": r.prunes.items,
+            "characters": r.prunes.chars,
+            "compaction": r.prunes.compaction,
+            "idle": r.prunes.idle,
+        },
+        "shadow": { "records": r.shadow.records, "items": r.shadow.items },
+        "wrongGuesses": { "count": r.wrong_guesses, "of": r.prune_requests },
     })
 }

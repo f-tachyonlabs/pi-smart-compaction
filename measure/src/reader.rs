@@ -19,6 +19,14 @@ pub const NOTE_TYPES: [&str; 2] = ["global-defaults:context", "smart-compaction:
 pub const TOOL_FAILURE_TYPES: [&str; 2] = ["global-defaults:compact", "smart-compaction:compact"];
 /// The name of the tool of the package.
 pub const COMPACT_TOOL: &str = "compact_context";
+/// The custom type of a prune record of the package.
+pub const PRUNE_TYPE: &str = "smart-compaction:prune";
+/// The custom type of the arm record of a window.
+pub const ARM_TYPE: &str = "smart-compaction:prune-arm";
+/// The name of the tool that shows a pruned tool output again.
+pub const RECALL_TOOL: &str = "recall_output";
+/// The start of the text of a stub of the package.
+pub const STUB_PREFIX: &str = "[smart-compaction: tool output removed";
 /// The headings of a pi summary.
 pub const HEADINGS: [&str; 6] = [
     "## Goal",
@@ -39,6 +47,10 @@ pub struct Usage {
     pub total_tokens: f64,
     /// `cost.total`.
     pub cost: f64,
+    /// `cost.cacheRead`.
+    pub cost_cache_read: f64,
+    /// `cost.cacheWrite`.
+    pub cost_cache_write: f64,
 }
 
 impl Usage {
@@ -66,6 +78,10 @@ pub struct ToolCall {
     pub path: Option<String>,
     /// The `keep` argument. Only for compact_context.
     pub keep: Option<String>,
+    /// The `command` argument. Only for bash.
+    pub command: Option<String>,
+    /// The `id` argument. Only for recall_output.
+    pub recall_id: Option<String>,
 }
 
 /// One tool result message.
@@ -97,13 +113,65 @@ pub struct CompactionRec {
     pub headings: usize,
 }
 
+/// One item of a prune record: one tool result.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PruneItemRec {
+    /// The id of the tool result entry.
+    pub entry_id: String,
+    pub tool_call_id: String,
+    pub tool: String,
+    /// The characters of the tool result.
+    pub chars: f64,
+}
+
+/// The values of a prune record (a custom entry of `PRUNE_TYPE`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PruneRec {
+    /// True for a prune that the package applied. False for a shadow record (an "off" window).
+    pub applied: bool,
+    /// "compaction" or "idle".
+    pub trigger: String,
+    /// The idle time before the prune request. Null or missing gives None.
+    pub idle_seconds: Option<f64>,
+    /// "on" or "off".
+    pub arm: String,
+    pub items: Vec<PruneItemRec>,
+    pub chars_per_token: f64,
+}
+
+/// The values of an arm record (a custom entry of `ARM_TYPE`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArmRec {
+    /// "on" or "off".
+    pub arm: String,
+    /// "test" or "on": the value of the prune switch.
+    pub mode: String,
+    /// "on" or "off": the value of the trigger switch.
+    pub trigger: String,
+}
+
+/// The values of a `context_edit` entry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EditRec {
+    /// The id of the entry that the edit changes.
+    pub target_id: String,
+    /// True when the new content is a stub of the package (its text starts with `STUB_PREFIX`).
+    pub own_stub: bool,
+}
+
 /// One entry of a session file, with only the values that the measure needs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rec {
     /// The entry type, for example "message", "compaction", "custom_message", or "usage".
     pub entry_type: String,
     pub id: Option<String>,
+    /// The `parentId` of the entry. None when the key does not exist, when it is null, or when it is not a string.
+    pub parent_id: Option<String>,
+    /// True when `parentId` is null: the entry is the start of a branch at the root of the tree.
+    pub parent_null: bool,
     pub timestamp: Option<String>,
+    /// `message.timestamp` of a message entry (milliseconds since 1970).
+    pub message_time_ms: Option<f64>,
     /// The role of a message entry.
     pub role: Option<String>,
     /// The stop reason of an assistant message.
@@ -124,6 +192,12 @@ pub struct Rec {
     pub usage_kind: Option<String>,
     /// The values of a compaction entry.
     pub compaction: Option<CompactionRec>,
+    /// The values of a prune record.
+    pub prune: Option<PruneRec>,
+    /// The values of an arm record.
+    pub arm: Option<ArmRec>,
+    /// The values of a `context_edit` entry.
+    pub edit: Option<EditRec>,
 }
 
 impl Rec {
@@ -141,6 +215,11 @@ fn opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
     })
 }
 
+/// A field that can be null: a null value gives Some(Value::Null), and only a missing key gives None.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
 /// The top-level fields of an entry that the measure reads. serde skips all other fields.
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -149,6 +228,8 @@ struct RawEntry {
     entry_type: Option<String>,
     #[serde(deserialize_with = "opt_string")]
     id: Option<String>,
+    #[serde(deserialize_with = "present")]
+    parent_id: Option<Value>,
     #[serde(deserialize_with = "opt_string")]
     timestamp: Option<String>,
     message: Option<Value>,
@@ -165,6 +246,10 @@ struct RawEntry {
     tokens_before: Option<Value>,
     from_hook: Option<Value>,
     details: Option<Value>,
+    data: Option<Value>,
+    #[serde(deserialize_with = "opt_string")]
+    target_id: Option<String>,
+    replacement: Option<Value>,
 }
 
 fn num(value: Option<&Value>) -> f64 {
@@ -196,6 +281,8 @@ fn usage_of(value: &Value) -> Usage {
         cache_write: num(value.get("cacheWrite")),
         total_tokens: num(value.get("totalTokens")),
         cost: num(value.get("cost").and_then(|c| c.get("total"))),
+        cost_cache_read: num(value.get("cost").and_then(|c| c.get("cacheRead"))),
+        cost_cache_write: num(value.get("cost").and_then(|c| c.get("cacheWrite"))),
     }
 }
 
@@ -233,11 +320,23 @@ fn tool_calls_of(content: Option<&Value>) -> Vec<ToolCall> {
             } else {
                 None
             };
+            let command = if name == "bash" {
+                string(args.and_then(|a| a.get("command")))
+            } else {
+                None
+            };
+            let recall_id = if name == RECALL_TOOL {
+                string(args.and_then(|a| a.get("id")))
+            } else {
+                None
+            };
             ToolCall {
                 id: string(b.get("id")),
                 name,
                 path,
                 keep,
+                command,
+                recall_id,
             }
         })
         .collect()
@@ -332,12 +431,66 @@ fn compaction_of(raw: &RawEntry) -> CompactionRec {
     }
 }
 
+/// The values of a prune record. A field with a wrong type, or an item with a bad field, gives None.
+fn prune_of(data: &Value) -> Option<PruneRec> {
+    let items = data
+        .get("items")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            Some(PruneItemRec {
+                entry_id: string(item.get("entryId"))?,
+                tool_call_id: string(item.get("toolCallId"))?,
+                tool: string(item.get("tool"))?,
+                chars: item.get("chars")?.as_f64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let idle_seconds = match data.get("idleSeconds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64()?),
+    };
+    Some(PruneRec {
+        applied: data.get("applied")?.as_bool()?,
+        trigger: string(data.get("trigger"))?,
+        idle_seconds,
+        arm: string(data.get("arm"))?,
+        items,
+        chars_per_token: data.get("charsPerToken")?.as_f64()?,
+    })
+}
+
+/// The values of an arm record. A field with a wrong type gives None.
+fn arm_of(data: &Value) -> Option<ArmRec> {
+    Some(ArmRec {
+        arm: string(data.get("arm"))?,
+        mode: string(data.get("mode"))?,
+        trigger: string(data.get("trigger"))?,
+    })
+}
+
+/// True when the content is a stub of the package: a string, or a list with a first text block, that starts with STUB_PREFIX.
+fn is_own_stub(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(s)) => s.starts_with(STUB_PREFIX),
+        Some(Value::Array(blocks)) => blocks.first().is_some_and(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with(STUB_PREFIX))
+        }),
+        _ => false,
+    }
+}
+
 /// Make the record of one entry. compact_calls has the ids of the compact_context calls before this entry.
 fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
     let entry_type = raw.entry_type.clone().unwrap_or_default();
     let mut rec = Rec {
         entry_type,
         id: raw.id.clone(),
+        parent_id: string(raw.parent_id.as_ref()),
+        parent_null: raw.parent_id.as_ref().is_some_and(Value::is_null),
         timestamp: raw.timestamp.clone(),
         ..Rec::default()
     };
@@ -347,6 +500,7 @@ fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
                 return rec;
             };
             rec.role = string(message.get("role"));
+            rec.message_time_ms = message.get("timestamp").and_then(Value::as_f64);
             match rec.role.as_deref() {
                 Some("assistant") => {
                     rec.stop_reason = string(message.get("stopReason"));
@@ -401,6 +555,21 @@ fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
         "compaction" => {
             rec.usage = raw.usage.as_ref().filter(|u| !u.is_null()).map(usage_of);
             rec.compaction = Some(compaction_of(&raw));
+        }
+        "custom" => {
+            rec.custom_type = raw.custom_type.clone();
+            let data = raw.data.as_ref().filter(|d| d.is_object());
+            match rec.custom_type.as_deref() {
+                Some(PRUNE_TYPE) => rec.prune = data.and_then(prune_of),
+                Some(ARM_TYPE) => rec.arm = data.and_then(arm_of),
+                _ => {}
+            }
+        }
+        "context_edit" => {
+            rec.edit = raw.target_id.clone().map(|target_id| EditRec {
+                target_id,
+                own_stub: is_own_stub(raw.replacement.as_ref().and_then(|r| r.get("content"))),
+            });
         }
         _ => {}
     }

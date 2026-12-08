@@ -33,6 +33,8 @@ pub struct Rereads {
 /// The values of one compaction.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompactionValues {
+    /// The id of the compaction entry.
+    pub id: Option<String>,
     pub time: Option<String>,
     /// "tool" when the last assistant message before the compaction has a compact_context call with a result that is not an
     /// error; else "pi". A failure message of the tool or an earlier compaction between them gives "pi".
@@ -252,6 +254,7 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
 
         let usage = rec.usage.clone().unwrap_or_default();
         out.push(CompactionValues {
+            id: rec.id.clone(),
             time: rec.timestamp.clone(),
             source: source_of(index),
             tokens_before: c.tokens_before,
