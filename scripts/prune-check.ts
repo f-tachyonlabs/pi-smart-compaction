@@ -11,8 +11,9 @@
  *     summary. Each request must have the tool recall_output.
  *   - off: no smart-compaction.json, so the prune is off.
  *   - base: the same as off, with the package of tag v0.1.3.
- * The request bodies of off and base must be equal after the removal of the key "metadata", and they must not have
- * recall_output.
+ * The request bodies of off and base must be equal after the removal of the top-level key "metadata", and they must not
+ * have recall_output. The off and base runs also name recall_output in --tools: --tools is an allowlist, and pi removes
+ * each tool that it does not name. Thus a wrong registration of recall_output with prune off shows in the requests.
  *
  * On success the check prints "prune check: pass (<pi version>)". Else it prints each failed check and the stderr of pi,
  * and exits 1. It removes its temp folder and stops the server in each case. To examine the requests and the session
@@ -162,6 +163,13 @@ function without(value: any, key: string): any {
 	return value;
 }
 
+/** A copy of a request body without the top-level key "metadata". A nested "metadata" key stays, so that a difference in it shows. */
+function withoutMetadata(body: any): any {
+	if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+	const { metadata: _metadata, ...rest } = body;
+	return rest;
+}
+
 /** The text of the last message of a request that is not a system message. */
 function lastText(request: any): string {
 	const messages = (request.messages ?? []).filter((message: any) => message.role !== "system");
@@ -229,7 +237,7 @@ function checkOn(run: Run, failures: string[]): void {
 	check("the session has 2 arm records", arms.length === 2, `arm records: ${arms.length}`);
 }
 
-/** The checks of the "off" and "base" runs: the same request bodies apart from "metadata", and no recall_output. */
+/** The checks of the "off" and "base" runs: the same request bodies apart from the top-level "metadata", and no recall_output. */
 function checkOffBase(off: Run, base: Run, failures: string[]): void {
 	for (const run of [off, base]) {
 		if (run.status !== 0 || run.timedOut) failures.push(`${run.name}: pi exits with status 0 (${run.timedOut ? "timeout" : `status ${run.status}`})`);
@@ -242,12 +250,12 @@ function checkOffBase(off: Run, base: Run, failures: string[]): void {
 		return;
 	}
 	for (let i = 0; i < off.requests.length; i++) {
-		const a = JSON.stringify(without(off.requests[i], "metadata"));
-		const b = JSON.stringify(without(base.requests[i], "metadata"));
+		const a = JSON.stringify(withoutMetadata(off.requests[i]));
+		const b = JSON.stringify(withoutMetadata(base.requests[i]));
 		if (a !== b) {
 			let at = 0;
 			while (at < a.length && a[at] === b[at]) at++;
-			failures.push(`off and base: request ${i + 1} is equal apart from "metadata" (first difference at character ${at}: off …${a.slice(Math.max(0, at - 60), at + 60)}… base …${b.slice(Math.max(0, at - 60), at + 60)}…)`);
+			failures.push(`off and base: request ${i + 1} is equal apart from the top-level "metadata" (first difference at character ${at}: off …${a.slice(Math.max(0, at - 60), at + 60)}… base …${b.slice(Math.max(0, at - 60), at + 60)}…)`);
 		}
 	}
 }
@@ -281,9 +289,12 @@ async function main(): Promise<number> {
 		const common = { tmp, work, readPath, pi };
 		const on = await runPi({ ...common, name: "on", packageDir: ROOT, tools: "read,compact_context,recall_output", userFile: { prune: "on", pruneAfterRequests: 1 } });
 		runs.push(on);
-		const off = await runPi({ ...common, name: "off", packageDir: ROOT, tools: "read,compact_context" });
+		// --tools is an allowlist: pi removes each tool that it does not name. The off and base runs name recall_output too,
+		// so that a wrong registration of recall_output with prune off shows in the requests. v0.1.3 does not register the
+		// tool, so the base requests do not change.
+		const off = await runPi({ ...common, name: "off", packageDir: ROOT, tools: "read,compact_context,recall_output" });
 		runs.push(off);
-		const old = await runPi({ ...common, name: "base", packageDir: base, tools: "read,compact_context" });
+		const old = await runPi({ ...common, name: "base", packageDir: base, tools: "read,compact_context,recall_output" });
 		runs.push(old);
 
 		const failures: string[] = [];
