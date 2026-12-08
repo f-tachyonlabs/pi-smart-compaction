@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::compaction::{CompactionValues, ToolCallValues};
 use crate::groups::{group_of, GroupValues};
-use crate::prune::{CauseCount, PruneReport, IDLE_SECONDS};
+use crate::prune::{CauseCount, LostWarming, PruneReport, Reuse, IDLE_SECONDS};
 use crate::session::SessionValues;
 
 /// The note under the table.
@@ -243,12 +243,70 @@ pub fn prune_text(r: &PruneReport) -> String {
         thousands(r.wrong_guesses as u64),
         thousands(r.prune_requests as u64),
     ));
+    let reuse = |x: &Reuse| {
+        format!(
+            "{} of {} items ({})",
+            thousands(x.reused as u64),
+            thousands(x.items as u64),
+            x.share()
+                .map_or("-".to_owned(), |p| format!("{:.1}%", p * 100.0)),
+        )
+    };
+    out.push_str(&format!(
+        "Re-use: applied {}, shadow {}.\n",
+        reuse(&r.reuse_applied),
+        reuse(&r.reuse_shadow),
+    ));
+    out.push_str(&format!(
+        "Carried stubs: {} windows start with {} stubs from earlier windows (from on {}, from off {}).\n\n",
+        thousands(r.carried.windows as u64),
+        thousands(r.carried.stubs as u64),
+        thousands(r.carried.from_on as u64),
+        thousands(r.carried.from_off as u64),
+    ));
+    let head = [
+        "Arm",
+        "Windows",
+        "Requests",
+        "Cost per request",
+        "Mean context",
+        "Requests per window",
+        "Re-reads per 100",
+        "Recalls per 100",
+        "Lost warming",
+    ];
+    let dash = |v: Option<f64>, f: &dyn Fn(f64) -> String| v.map_or("-".to_owned(), f);
+    let rows: Vec<Vec<String>> = r
+        .arms
+        .iter()
+        .map(|x| {
+            vec![
+                x.arm.to_owned(),
+                thousands(x.windows as u64),
+                thousands(x.requests as u64),
+                dash(x.cost_per_request, &money),
+                dash(x.mean_context, &|c| thousands(c.round() as u64)),
+                dash(x.requests_per_window, &|v| format!("{v:.1}")),
+                dash(x.rereads_per_100, &|v| format!("{v:.2}")),
+                dash(x.recalls_per_100, &|v| format!("{v:.2}")),
+                format!(
+                    "{} ({})",
+                    thousands(x.lost_warming.gaps as u64),
+                    money(x.lost_warming.cost)
+                ),
+            ]
+        })
+        .collect();
+    out.push_str(&columns(&head, rows));
     out
 }
 
 /// The JSON object of the prune report, with the same values as the text.
 pub fn prune_json(r: &PruneReport) -> Value {
     let cause = |c: &CauseCount| json!({ "count": c.count, "cost": c.cost });
+    let reuse = |x: &Reuse| json!({ "items": x.items, "reused": x.reused, "share": x.share() });
+    let lost = |x: &LostWarming| json!({ "gaps": x.gaps, "cost": x.cost });
+    let arm = |name: &str| r.arms.iter().find(|x| x.arm == name);
     let count = |arm: &str| {
         r.rows
             .iter()
@@ -286,5 +344,27 @@ pub fn prune_json(r: &PruneReport) -> Value {
         },
         "shadow": { "records": r.shadow.records, "items": r.shadow.items },
         "wrongGuesses": { "count": r.wrong_guesses, "of": r.prune_requests },
+        "reuse": { "applied": reuse(&r.reuse_applied), "shadow": reuse(&r.reuse_shadow) },
+        "carried": {
+            "windows": r.carried.windows,
+            "stubs": r.carried.stubs,
+            "fromOn": r.carried.from_on,
+            "fromOff": r.carried.from_off,
+        },
+        "lostWarming": {
+            "on": lost(&arm("on").map(|x| x.lost_warming).unwrap_or_default()),
+            "off": lost(&arm("off").map(|x| x.lost_warming).unwrap_or_default()),
+        },
+        "arms": r.arms.iter().map(|x| json!({
+            "arm": x.arm,
+            "windows": x.windows,
+            "requests": x.requests,
+            "costPerRequest": x.cost_per_request,
+            "meanContext": x.mean_context,
+            "requestsPerWindow": x.requests_per_window,
+            "reReadsPer100": x.rereads_per_100.map(number),
+            "recallsPer100": x.recalls_per_100.map(number),
+            "lostWarming": lost(&x.lost_warming),
+        })).collect::<Vec<_>>(),
     })
 }

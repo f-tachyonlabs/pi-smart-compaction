@@ -1,13 +1,15 @@
-//! The prune report: the windows of each session, the cold requests and their cause, the prune records, and the wrong cold
-//! guesses.
+//! The prune report: the windows of each session, the cold requests and their cause, the prune records, the wrong cold
+//! guesses, the re-use of pruned and shadow items, the carried stubs, the lost warming, and the arm rows.
 //!
 //! A window is the part of a branch path between two compactions. The tool finds the window of each entry from the `parentId`
 //! chain, not from the file order: a file can hold several branches, and an entry of one branch can come after a compaction
 //! of another branch (oracle O8).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::reader::{ArmRec, Rec, Usage};
+use crate::compaction::{compaction_values, CompactionValues};
+use crate::groups::rereads_per_100;
+use crate::reader::{ArmRec, Rec, ToolCall, Usage, RECALL_TOOL};
 
 /// A request is cold when its cache write is this share of its context or more (decision D5).
 pub const COLD_SHARE: f64 = 0.5;
@@ -15,6 +17,8 @@ pub const COLD_SHARE: f64 = 0.5;
 pub const IDLE_SECONDS: f64 = 330.0;
 /// The key of the window before the first compaction of a branch.
 pub const ROOT: &str = "root";
+/// The maximum idle time in seconds of a lost-warming gap: 30 minutes (spec 6.9).
+pub const LOST_WARMING_MAX_SECONDS: f64 = 1_800.0;
 
 /// One window of a session.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -256,6 +260,10 @@ pub struct SessionPrune {
     pub window_of: Vec<Option<usize>>,
     /// The prune records (applied and shadow) in the kept windows, in file order.
     pub events: Vec<PruneEvent>,
+    /// The arm name ("on", "off", or "none") of the window of each record. The filter does not change this value.
+    pub record_arm: Vec<&'static str>,
+    /// The values of each compaction of the session (file order).
+    pub compactions: Vec<CompactionValues>,
 }
 
 impl SessionPrune {
@@ -263,15 +271,18 @@ impl SessionPrune {
     pub fn new(recs: Vec<Rec>, session: usize, keep: impl Fn(&Window) -> bool) -> Self {
         let parents = parents(&recs);
         let (all, all_of) = assign(&recs, &parents, session);
+        let compactions = compaction_values(&recs);
         let mut index: Vec<Option<usize>> = vec![None; all.len()];
         let mut windows = Vec::new();
-        for (i, w) in all.into_iter().enumerate() {
-            if !w.requests.is_empty() && keep(&w) {
+        for (i, w) in all.iter().enumerate() {
+            if !w.requests.is_empty() && keep(w) {
                 index[i] = Some(windows.len());
-                windows.push(w);
+                windows.push(w.clone());
             }
         }
         let window_of: Vec<Option<usize>> = all_of.iter().map(|&w| index[w]).collect();
+        let arms: Vec<&'static str> = all.iter().map(arm_name).collect();
+        let record_arm = all_of.iter().map(|&w| arms[w]).collect();
         let events = recs
             .iter()
             .enumerate()
@@ -290,6 +301,8 @@ impl SessionPrune {
             windows,
             window_of,
             events,
+            record_arm,
+            compactions,
         }
     }
 }
@@ -358,6 +371,16 @@ pub struct PruneReport {
     pub wrong_guesses: usize,
     /// The different prune requests of the applied and shadow records.
     pub prune_requests: usize,
+    /// The re-use of the applied items.
+    pub reuse_applied: Reuse,
+    /// The re-use of the shadow items (each entry id one time per window).
+    pub reuse_shadow: Reuse,
+    /// The applied and shadow items of all sessions, with their first re-use event.
+    pub reuse_items: Vec<ReuseItem>,
+    /// The stubs that the windows get from earlier windows.
+    pub carried: Carried,
+    /// The arm rows "on" and "off" of the test-mode windows, in this order.
+    pub arms: Vec<ArmRow>,
 }
 
 /// The arm row of a window: "on", "off", or "none" (no arm record, or an arm of another value).
@@ -447,7 +470,384 @@ pub fn report(sessions: &[SessionPrune]) -> PruneReport {
         row.mean_context = (row.requests > 0).then(|| context / row.requests as f64);
     }
     r.rows = rows;
+    (r.reuse_applied, r.reuse_shadow) = reuse(sessions);
+    r.reuse_items = sessions.iter().flat_map(reuse_items).collect();
+    r.carried = carried(sessions);
+    r.arms = arm_rows(sessions, false);
     r
+}
+
+/// The count of items and the count of the items with a re-use event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reuse {
+    pub items: usize,
+    pub reused: usize,
+}
+
+impl Reuse {
+    /// The share (0 to 1) of the items with a re-use event. None without items.
+    pub fn share(&self) -> Option<f64> {
+        (self.items > 0).then(|| self.reused as f64 / self.items as f64)
+    }
+}
+
+/// The first re-use event of an item.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReuseEvent {
+    /// The record index of the request with the call.
+    pub request: usize,
+    /// The tool of the call: "recall_output", "bash", or "read".
+    pub tool: String,
+    /// The characters of the result of the call. None when the session has no result for the call.
+    pub result_chars: Option<usize>,
+}
+
+/// One applied or shadow item of a prune record, and its first re-use event.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReuseItem {
+    /// The index of the session in the report.
+    pub session: usize,
+    /// The index of the window in `SessionPrune.windows`.
+    pub window: usize,
+    /// The record index of the prune record. For a shadow item, this is the first record of the window with the item.
+    pub record: usize,
+    pub applied: bool,
+    /// The id of the tool result entry.
+    pub entry_id: String,
+    /// The characters of the tool result.
+    pub chars: f64,
+    /// The `charsPerToken` of the prune record.
+    pub chars_per_token: f64,
+    /// The first re-use event. None when the item has no re-use event.
+    pub event: Option<ReuseEvent>,
+}
+
+/// True when the record `index` is `anchor`, or `anchor` is among its ancestors.
+fn descends_from(parents: &[Option<usize>], index: usize, anchor: usize) -> bool {
+    let mut at = Some(index);
+    while let Some(i) = at {
+        if i == anchor {
+            return true;
+        }
+        if i < anchor {
+            return false;
+        }
+        at = parents[i];
+    }
+    false
+}
+
+/// True when the call is a re-use of the item: a `recall_output` call with the entry id of the item, a `bash` call with the
+/// command of the original call, or a `read` call with the path of the original call.
+fn is_reuse(call: &ToolCall, entry_id: &str, original: Option<&ToolCall>) -> bool {
+    if call.name == RECALL_TOOL {
+        return call.recall_id.as_deref() == Some(entry_id);
+    }
+    let Some(original) = original.filter(|o| o.name == call.name) else {
+        return false;
+    };
+    match call.name.as_str() {
+        "bash" => call.command.is_some() && call.command == original.command,
+        "read" => call.path.is_some() && call.path == original.path,
+        _ => false,
+    }
+}
+
+/// The applied and shadow items of a session, with their first re-use event (oracle O7). The search starts at the prune
+/// request: the first request that sent the stub. It continues in the later requests of the same window that descend from the
+/// prune request. Without a prune request, the search uses the requests that descend from the prune record. A shadow entry id
+/// counts one time per window, from its first record (oracle O10). An applied item counts one time for each record.
+pub fn reuse_items(s: &SessionPrune) -> Vec<ReuseItem> {
+    let calls: HashMap<&str, &ToolCall> = s
+        .recs
+        .iter()
+        .filter(|r| r.is_assistant())
+        .flat_map(|r| r.tool_calls.iter())
+        .filter_map(|c| c.id.as_deref().map(|id| (id, c)))
+        .collect();
+    let results: HashMap<&str, usize> = s
+        .recs
+        .iter()
+        .filter_map(|r| r.tool_result.as_ref())
+        .filter_map(|t| t.tool_call_id.as_deref().map(|id| (id, t.text_len)))
+        .collect();
+    let mut shadow_seen: HashSet<(usize, &str)> = HashSet::new();
+    let mut out = Vec::new();
+    for e in &s.events {
+        let p = s.recs[e.record].prune.as_ref().expect("a prune record");
+        let anchor = e.request.unwrap_or(e.record);
+        let window = &s.windows[e.window];
+        for item in &p.items {
+            if !p.applied && !shadow_seen.insert((e.window, item.entry_id.as_str())) {
+                continue;
+            }
+            let original = calls.get(item.tool_call_id.as_str()).copied();
+            let event = window
+                .requests
+                .iter()
+                .filter(|&&q| descends_from(&s.parents, q, anchor))
+                .find_map(|&q| {
+                    let call = s.recs[q]
+                        .tool_calls
+                        .iter()
+                        .find(|c| is_reuse(c, &item.entry_id, original))?;
+                    Some(ReuseEvent {
+                        request: q,
+                        tool: call.name.clone(),
+                        result_chars: call.id.as_deref().and_then(|id| results.get(id).copied()),
+                    })
+                });
+            out.push(ReuseItem {
+                session: window.session,
+                window: e.window,
+                record: e.record,
+                applied: p.applied,
+                entry_id: item.entry_id.clone(),
+                chars: item.chars,
+                chars_per_token: p.chars_per_token,
+                event,
+            });
+        }
+    }
+    out
+}
+
+/// The re-use of the applied items and of the shadow items of the sessions (see `reuse_items`).
+pub fn reuse(sessions: &[SessionPrune]) -> (Reuse, Reuse) {
+    let (mut applied, mut shadow) = (Reuse::default(), Reuse::default());
+    for item in sessions.iter().flat_map(reuse_items) {
+        let r = if item.applied {
+            &mut applied
+        } else {
+            &mut shadow
+        };
+        r.items += 1;
+        r.reused += usize::from(item.event.is_some());
+    }
+    (applied, shadow)
+}
+
+/// The stubs that windows get from earlier windows (oracle O11).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// The windows that start with 1 or more stubs from earlier windows.
+    pub windows: usize,
+    pub stubs: usize,
+    /// The stubs that an "on" window wrote.
+    pub from_on: usize,
+    /// The stubs that an "off" window wrote.
+    pub from_off: usize,
+}
+
+/// One stub that a window gets from an earlier window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarriedStub {
+    /// The record index of the entry with the stub.
+    pub target: usize,
+    /// The record index of the `context_edit` entry.
+    pub edit: usize,
+    /// The arm of the window of the edit: "on", "off", or "none".
+    pub from: &'static str,
+}
+
+/// The stubs that the window `window` (an index in `SessionPrune.windows`) gets from earlier windows. The kept part of the
+/// compaction is the ancestor path of the compaction from `firstKeptEntryId` to the compaction. A stub is carried when the
+/// last `context_edit` of an entry of the kept part, on the ancestor path of the compaction, is an own stub. When the path has
+/// no entry with the `firstKeptEntryId`, the kept part is empty. The root window gets no stubs.
+pub fn carried_stubs(s: &SessionPrune, window: usize) -> Vec<CarriedStub> {
+    let Some(start) = s.windows[window].start else {
+        return Vec::new();
+    };
+    let first_kept = s.recs[start]
+        .compaction
+        .as_ref()
+        .and_then(|c| c.first_kept_entry_id.as_deref());
+    let mut path = Vec::new();
+    let mut at = s.parents[start];
+    while let Some(i) = at {
+        path.push(i);
+        at = s.parents[i];
+    }
+    let kept: HashSet<usize> = match path
+        .iter()
+        .position(|&i| first_kept.is_some() && s.recs[i].id.as_deref() == first_kept)
+    {
+        Some(end) => path[..=end].iter().copied().collect(),
+        None => HashSet::new(),
+    };
+    let ids: HashMap<&str, usize> = kept
+        .iter()
+        .filter_map(|&i| s.recs[i].id.as_deref().map(|id| (id, i)))
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    // The path goes from the compaction to the root, so the first edit of a target is its last edit.
+    for &i in &path {
+        let Some(edit) = s.recs[i].edit.as_ref() else {
+            continue;
+        };
+        if !seen.insert(edit.target_id.as_str()) || !edit.own_stub {
+            continue;
+        }
+        if let Some(&target) = ids.get(edit.target_id.as_str()) {
+            out.push(CarriedStub {
+                target,
+                edit: i,
+                from: s.record_arm[i],
+            });
+        }
+    }
+    out.sort_by_key(|c| c.target);
+    out
+}
+
+/// The carried stubs of all windows of the sessions.
+pub fn carried(sessions: &[SessionPrune]) -> Carried {
+    let mut c = Carried::default();
+    for s in sessions {
+        for w in 0..s.windows.len() {
+            let stubs = carried_stubs(s, w);
+            if stubs.is_empty() {
+                continue;
+            }
+            c.windows += 1;
+            c.stubs += stubs.len();
+            c.from_on += stubs.iter().filter(|x| x.from == "on").count();
+            c.from_off += stubs.iter().filter(|x| x.from == "off").count();
+        }
+    }
+    c
+}
+
+/// The idle gaps after a final answer with no warm ping, and their cache-write cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LostWarming {
+    pub gaps: usize,
+    pub cost: f64,
+}
+
+/// The lost warming of the window `window` (an index in `SessionPrune.windows`). A gap is a final answer (a request with stop
+/// reason "stop"), then the next request on its path in the same window, with more than 330 s and at most 1,800 s from the
+/// entry time of the answer to the `message.timestamp` of the next request, and no `cache_warm` entry between them on the
+/// path. When a time is missing, the other time of the same entry replaces it. The cost of a gap is the `cost.cacheWrite` of
+/// the next request.
+pub fn lost_warming(s: &SessionPrune, window: usize) -> LostWarming {
+    let w = &s.windows[window];
+    let entry_ms = |r: &Rec| r.timestamp.as_deref().and_then(iso_ms);
+    let mut lost = LostWarming::default();
+    for &next in &w.requests {
+        let mut at = s.parents[next];
+        let mut pinged = false;
+        let answer = loop {
+            let Some(i) = at else { break None };
+            if s.window_of[i] != s.window_of[next] {
+                break None;
+            }
+            if is_request(&s.recs[i]) {
+                break Some(i);
+            }
+            pinged |= is_warm_ping(&s.recs[i]);
+            at = s.parents[i];
+        };
+        let Some(answer) = answer.filter(|&a| s.recs[a].stop_reason.as_deref() == Some("stop"))
+        else {
+            continue;
+        };
+        if pinged {
+            continue;
+        }
+        let a = &s.recs[answer];
+        let n = &s.recs[next];
+        let from = entry_ms(a).or(a.message_time_ms);
+        let to = n.message_time_ms.or_else(|| entry_ms(n));
+        let Some(gap) = from.zip(to).map(|(f, t)| (t - f) / 1000.0) else {
+            continue;
+        };
+        if gap > IDLE_SECONDS && gap <= LOST_WARMING_MAX_SECONDS {
+            lost.gaps += 1;
+            lost.cost += n.usage.as_ref().map_or(0.0, |u| u.cost_cache_write);
+        }
+    }
+    lost
+}
+
+/// The values of the test-mode windows of one arm.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArmRow {
+    /// "on" or "off".
+    pub arm: &'static str,
+    pub windows: usize,
+    pub requests: usize,
+    /// The request cost / the requests. None without requests.
+    pub cost_per_request: Option<f64>,
+    /// The mean context of the requests. None without requests.
+    pub mean_context: Option<f64>,
+    /// The requests / the windows. None without windows.
+    pub requests_per_window: Option<f64>,
+    /// The re-read calls for each 100 requests, from the compaction values of the windows (the existing metric). None when
+    /// no window has a compaction with a re-read window of 1 or more assistant messages.
+    pub rereads_per_100: Option<f64>,
+    /// The `recall_output` calls for each 100 requests. None without requests.
+    pub recalls_per_100: Option<f64>,
+    pub lost_warming: LostWarming,
+}
+
+/// The arm rows "on" and "off" (in this order) of the windows whose arm record has mode "test". With `without_carried`, the
+/// rows do not use the windows that start with carried stubs (oracle O11).
+pub fn arm_rows(sessions: &[SessionPrune], without_carried: bool) -> Vec<ArmRow> {
+    ["on", "off"]
+        .into_iter()
+        .map(|arm| {
+            let mut row = ArmRow {
+                arm,
+                ..ArmRow::default()
+            };
+            let (mut cost, mut context, mut recalls) = (0.0, 0.0, 0_usize);
+            let (mut calls, mut seen) = (0_usize, 0_usize);
+            for s in sessions {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    let test = w.arm.as_ref().is_some_and(|a| a.mode == "test");
+                    if !test || arm_name(w) != arm {
+                        continue;
+                    }
+                    if without_carried && !carried_stubs(s, wi).is_empty() {
+                        continue;
+                    }
+                    row.windows += 1;
+                    for &i in &w.requests {
+                        let rec = &s.recs[i];
+                        let u = rec.usage.as_ref().expect("a request has a usage");
+                        row.requests += 1;
+                        cost += u.cost;
+                        context += u.context();
+                        recalls += rec
+                            .tool_calls
+                            .iter()
+                            .filter(|c| c.name == RECALL_TOOL)
+                            .count();
+                    }
+                    if let Some(c) = s
+                        .compactions
+                        .iter()
+                        .find(|c| w.start.is_some() && c.id.as_deref() == Some(w.key.as_str()))
+                    {
+                        calls += c.rereads.calls;
+                        seen += c.window;
+                    }
+                    let lost = lost_warming(s, wi);
+                    row.lost_warming.gaps += lost.gaps;
+                    row.lost_warming.cost += lost.cost;
+                }
+            }
+            let requests = row.requests as f64;
+            row.cost_per_request = (row.requests > 0).then(|| cost / requests);
+            row.mean_context = (row.requests > 0).then(|| context / requests);
+            row.requests_per_window = (row.windows > 0).then(|| requests / row.windows as f64);
+            row.rereads_per_100 = (seen > 0).then(|| rereads_per_100(calls, seen));
+            row.recalls_per_100 = (row.requests > 0).then(|| recalls as f64 / requests * 100.0);
+            row
+        })
+        .collect()
 }
 
 #[cfg(test)]

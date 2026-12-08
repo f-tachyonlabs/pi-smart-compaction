@@ -2,9 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pi_compaction_measure::output::{prune_json, prune_text};
-use pi_compaction_measure::prune::{report, windows, SessionPrune, Window};
+use pi_compaction_measure::prune::{
+    arm_rows, carried_stubs, lost_warming, report, reuse, reuse_items, windows, Carried,
+    LostWarming, Reuse, SessionPrune, Window,
+};
 use pi_compaction_measure::reader::{
-    read_session, CompactionRec, PruneItemRec, PruneRec, Rec, Usage, ARM_TYPE, PRUNE_TYPE,
+    read_session, ArmRec, CompactionRec, EditRec, PruneItemRec, PruneRec, Rec, ToolCall,
+    ToolResult, Usage, ARM_TYPE, PRUNE_TYPE, RECALL_TOOL,
 };
 
 fn fixture() -> PathBuf {
@@ -371,4 +375,532 @@ fn the_compaction_values_have_the_compaction_id() {
     let c = pi_compaction_measure::compaction::compaction_values(&recs());
     let ids: Vec<Option<&str>> = c.iter().map(|c| c.id.as_deref()).collect();
     assert_eq!(ids, [Some("C1"), Some("C2")]);
+}
+
+// Task 9: re-use, shadow, carried stubs, lost warming, arm rows.
+
+/// A message entry with an id and a parent.
+fn entry(id: &str, parent: Option<&str>) -> Rec {
+    Rec {
+        entry_type: "message".to_owned(),
+        id: Some(id.to_owned()),
+        parent_id: parent.map(str::to_owned),
+        parent_null: parent.is_none(),
+        ..Rec::default()
+    }
+}
+
+/// A good request at a message time in seconds, with a usage of 100 tokens and the cache write `write`.
+fn ask(id: &str, parent: Option<&str>, seconds: f64, write: f64, calls: Vec<ToolCall>) -> Rec {
+    Rec {
+        role: Some("assistant".to_owned()),
+        stop_reason: Some(if calls.is_empty() { "stop" } else { "toolUse" }.to_owned()),
+        message_time_ms: Some(seconds * 1000.0),
+        timestamp: Some(format!(
+            "1970-01-01T00:{:02}:{:02}.000Z",
+            seconds as u64 / 60,
+            seconds as u64 % 60
+        )),
+        usage: Some(Usage {
+            input: 10.0,
+            cache_read: 100.0 - write,
+            cache_write: write,
+            cost: 0.01,
+            cost_cache_write: write / 1_000.0,
+            ..Usage::default()
+        }),
+        tool_calls: calls,
+        ..entry(id, parent)
+    }
+}
+
+fn call(id: &str, name: &str) -> ToolCall {
+    ToolCall {
+        id: Some(id.to_owned()),
+        name: name.to_owned(),
+        ..ToolCall::default()
+    }
+}
+
+fn bash_call(id: &str, command: &str) -> ToolCall {
+    ToolCall {
+        command: Some(command.to_owned()),
+        ..call(id, "bash")
+    }
+}
+
+fn read_call(id: &str, path: &str) -> ToolCall {
+    ToolCall {
+        path: Some(path.to_owned()),
+        ..call(id, "read")
+    }
+}
+
+fn recall_call(id: &str, target: &str) -> ToolCall {
+    ToolCall {
+        recall_id: Some(target.to_owned()),
+        ..call(id, RECALL_TOOL)
+    }
+}
+
+fn result(id: &str, parent: &str, call_id: &str, chars: usize) -> Rec {
+    Rec {
+        role: Some("toolResult".to_owned()),
+        tool_result: Some(ToolResult {
+            tool_call_id: Some(call_id.to_owned()),
+            text_len: chars,
+            ..ToolResult::default()
+        }),
+        ..entry(id, Some(parent))
+    }
+}
+
+fn arm_record(id: &str, parent: &str, arm: &str, mode: &str) -> Rec {
+    Rec {
+        entry_type: "custom".to_owned(),
+        custom_type: Some(ARM_TYPE.to_owned()),
+        arm: Some(ArmRec {
+            arm: arm.to_owned(),
+            mode: mode.to_owned(),
+            trigger: "on".to_owned(),
+        }),
+        ..entry(id, Some(parent))
+    }
+}
+
+/// A prune record with items (entry id, tool call id, tool), 3,000 characters each.
+fn prune_of(id: &str, parent: &str, applied: bool, items: &[(&str, &str, &str)]) -> Rec {
+    Rec {
+        entry_type: "custom".to_owned(),
+        custom_type: Some(PRUNE_TYPE.to_owned()),
+        prune: Some(PruneRec {
+            applied,
+            trigger: "compaction".to_owned(),
+            idle_seconds: None,
+            arm: if applied { "on" } else { "off" }.to_owned(),
+            items: items
+                .iter()
+                .map(|(e, c, t)| PruneItemRec {
+                    entry_id: (*e).to_owned(),
+                    tool_call_id: (*c).to_owned(),
+                    tool: (*t).to_owned(),
+                    chars: 3_000.0,
+                })
+                .collect(),
+            chars_per_token: 2.2,
+        }),
+        ..entry(id, Some(parent))
+    }
+}
+
+fn compaction_at(id: &str, parent: &str, first_kept: &str) -> Rec {
+    Rec {
+        entry_type: "compaction".to_owned(),
+        compaction: Some(CompactionRec {
+            first_kept_entry_id: Some(first_kept.to_owned()),
+            ..CompactionRec::default()
+        }),
+        ..entry(id, Some(parent))
+    }
+}
+
+fn edit_of(id: &str, parent: &str, target: &str) -> Rec {
+    Rec {
+        entry_type: "context_edit".to_owned(),
+        edit: Some(EditRec {
+            target_id: target.to_owned(),
+            own_stub: true,
+        }),
+        ..entry(id, Some(parent))
+    }
+}
+
+fn warm_ping(id: &str, parent: &str, time: &str) -> Rec {
+    Rec {
+        entry_type: "usage".to_owned(),
+        usage_kind: Some("cache_warm".to_owned()),
+        timestamp: Some(time.to_owned()),
+        usage: Some(Usage::default()),
+        ..entry(id, Some(parent))
+    }
+}
+
+fn session(recs: Vec<Rec>) -> SessionPrune {
+    SessionPrune::new(recs, 0, |_| true)
+}
+
+#[test]
+fn reuse_the_recall_in_window_c1_counts_for_the_applied_item() {
+    let s = session(recs());
+    let (applied, _) = reuse(std::slice::from_ref(&s));
+    assert_eq!(
+        applied,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+    let items = reuse_items(&s);
+    let item = items.iter().find(|i| i.applied).unwrap();
+    assert_eq!(item.entry_id, "t1");
+    close(item.chars, 3_000.0);
+    close(item.chars_per_token, 2.2);
+    // The first re-use event: the recall_output call of a5, with the 3,000-character result t5.
+    let event = item.event.as_ref().unwrap();
+    assert_eq!(s.recs[event.request].id.as_deref(), Some("a5"));
+    assert_eq!(event.tool, RECALL_TOOL);
+    assert_eq!(event.result_chars, Some(3_000));
+}
+
+#[test]
+fn reuse_the_bash_make_in_window_c2_counts_for_the_shadow_item() {
+    let s = session(recs());
+    let (_, shadow) = reuse(std::slice::from_ref(&s));
+    assert_eq!(
+        shadow,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+    let items = reuse_items(&s);
+    let item = items.iter().find(|i| !i.applied).unwrap();
+    assert_eq!(item.entry_id, "t2");
+    let event = item.event.as_ref().unwrap();
+    assert_eq!(s.recs[event.request].id.as_deref(), Some("a10"));
+    assert_eq!(
+        (event.tool.as_str(), event.result_chars),
+        ("bash", Some(3_000))
+    );
+    let r = fixture_report();
+    assert_eq!(
+        r.reuse_applied,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+    assert_eq!(
+        r.reuse_shadow,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+}
+
+#[test]
+fn reuse_a_reuse_in_the_first_stubbed_request_counts() {
+    // Oracle O7: the prune request q itself has the recall_output call, before the record p at its turn_end.
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![read_call("c1", "src/x.ts")]),
+        result("t", "a", "c1", 3_000),
+        compaction_at("K", "t", "a"),
+        ask("q", Some("K"), 10.0, 90.0, vec![recall_call("c2", "t")]),
+        result("r", "q", "c2", 3_000),
+        prune_of("p", "r", true, &[("t", "c1", "read")]),
+        ask("b", Some("p"), 20.0, 1.0, vec![]),
+    ];
+    let s = session(recs);
+    let (applied, _) = reuse(std::slice::from_ref(&s));
+    assert_eq!(
+        applied,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+    let event = reuse_items(&s)[0].event.clone().unwrap();
+    assert_eq!(s.recs[event.request].id.as_deref(), Some("q"));
+    assert_eq!(event.result_chars, Some(3_000));
+}
+
+#[test]
+fn reuse_a_read_of_the_path_counts_and_other_branches_and_requests_before_do_not() {
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![read_call("c1", "src/x.ts")]),
+        result("t", "a", "c1", 3_000),
+        compaction_at("K", "t", "a"),
+        ask("q", Some("K"), 10.0, 90.0, vec![]),
+        prune_of("p", "q", true, &[("t", "c1", "read")]),
+        // A sibling branch from the compaction: not a descendant of the prune request.
+        ask(
+            "x",
+            Some("K"),
+            15.0,
+            90.0,
+            vec![read_call("c3", "src/x.ts")],
+        ),
+        ask(
+            "b",
+            Some("p"),
+            20.0,
+            1.0,
+            vec![read_call("c2", "src/other.ts")],
+        ),
+        ask("d", Some("b"), 30.0, 1.0, vec![read_call("c4", "src/x.ts")]),
+    ];
+    let s = session(recs);
+    let items = reuse_items(&s);
+    let event = items[0].event.clone().unwrap();
+    assert_eq!(s.recs[event.request].id.as_deref(), Some("d"));
+    assert_eq!((event.tool.as_str(), event.result_chars), ("read", None));
+    // Without the read of d: no re-use.
+    let recs: Vec<Rec> = s
+        .recs
+        .iter()
+        .filter(|r| r.id.as_deref() != Some("d"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        reuse(&[session(recs)]).0,
+        Reuse {
+            items: 1,
+            reused: 0
+        }
+    );
+}
+
+#[test]
+fn shadow_the_same_item_at_two_cold_points_counts_one_time() {
+    // Oracle O10: the shadow item t is in the records of 2 cold points of the same window.
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![bash_call("c1", "make")]),
+        result("t", "a", "c1", 3_000),
+        compaction_at("K", "t", "a"),
+        ask("q", Some("K"), 10.0, 90.0, vec![]),
+        prune_of("p", "q", false, &[("t", "c1", "bash")]),
+        ask("q2", Some("p"), 1_000.0, 90.0, vec![]),
+        prune_of("p2", "q2", false, &[("t", "c1", "bash")]),
+        ask("b", Some("p2"), 1_010.0, 1.0, vec![bash_call("c2", "make")]),
+    ];
+    let s = session(recs);
+    let (_, shadow) = reuse(std::slice::from_ref(&s));
+    assert_eq!(
+        shadow,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+    let items = reuse_items(&s);
+    assert_eq!(items.len(), 1);
+    // The item counts from its first selection p.
+    assert_eq!(s.recs[items[0].record].id.as_deref(), Some("p"));
+    // The Prunes line still counts the 2 records.
+    let r = report(&[s]);
+    assert_eq!((r.shadow.records, r.shadow.items), (2, 2));
+    assert_eq!(
+        r.reuse_shadow,
+        Reuse {
+            items: 1,
+            reused: 1
+        }
+    );
+}
+
+#[test]
+fn carried_window_c2_inherits_1_stub_from_an_on_window() {
+    let s = session(recs());
+    let keys: Vec<&str> = s.windows.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["root", "C1", "C2"]);
+    assert!(carried_stubs(&s, 0).is_empty());
+    assert!(carried_stubs(&s, 1).is_empty());
+    let stubs = carried_stubs(&s, 2);
+    assert_eq!(stubs.len(), 1);
+    assert_eq!(s.recs[stubs[0].target].id.as_deref(), Some("t1"));
+    assert_eq!(s.recs[stubs[0].edit].id.as_deref(), Some("e1"));
+    assert_eq!(stubs[0].from, "on");
+    assert_eq!(
+        fixture_report().carried,
+        Carried {
+            windows: 1,
+            stubs: 1,
+            from_on: 1,
+            from_off: 0
+        }
+    );
+}
+
+#[test]
+fn carried_an_edit_of_an_entry_before_the_kept_part_is_not_carried() {
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![read_call("c1", "src/x.ts")]),
+        result("t", "a", "c1", 3_000),
+        arm_record("r", "t", "off", "test"),
+        ask("b", Some("r"), 10.0, 1.0, vec![]),
+        edit_of("e", "b", "t"),
+        ask("d", Some("e"), 20.0, 1.0, vec![]),
+        // K keeps only d: the edit of t is not in the kept part.
+        compaction_at("K", "d", "d"),
+        ask("f", Some("K"), 30.0, 90.0, vec![]),
+        // L keeps t (first kept a): the stub of t, from an off window, is in the kept part.
+        compaction_at("L", "d", "a"),
+        ask("g", Some("L"), 40.0, 90.0, vec![]),
+    ];
+    let s = session(recs);
+    let keys: Vec<&str> = s.windows.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["root", "K", "L"]);
+    assert!(carried_stubs(&s, 1).is_empty());
+    let stubs = carried_stubs(&s, 2);
+    assert_eq!(stubs.len(), 1);
+    assert_eq!(stubs[0].from, "off");
+    assert_eq!(
+        report(&[s]).carried,
+        Carried {
+            windows: 1,
+            stubs: 1,
+            from_on: 0,
+            from_off: 1
+        }
+    );
+}
+
+#[test]
+fn the_arm_check_also_runs_without_the_windows_with_carried_stubs() {
+    let s = session(recs());
+    let all = arm_rows(std::slice::from_ref(&s), false);
+    assert_eq!((all[0].windows, all[1].windows), (2, 1));
+    // Window C2 (off) starts with the stub of t1, so the rows without carried stubs have no off window.
+    let without = arm_rows(std::slice::from_ref(&s), true);
+    assert_eq!(
+        (without[0].arm, without[0].windows, without[0].requests),
+        ("on", 2, 9)
+    );
+    assert_eq!(
+        (without[1].arm, without[1].windows, without[1].requests),
+        ("off", 0, 0)
+    );
+    assert_eq!(without[1].cost_per_request, None);
+}
+
+#[test]
+fn lost_warming_one_gap_in_the_off_window_with_the_cache_write_cost_of_the_next_request() {
+    let s = session(recs());
+    // a11 (final answer, entry time 09:10:33) then a12 (message time 09:20:33): 600 s, no warm ping.
+    let lost = lost_warming(&s, 2);
+    assert_eq!(lost.gaps, 1);
+    close(lost.cost, 0.178_25);
+    // Window C1: a6 then a8 is 2,315 s, more than 1,800 s. Window root: no next request after a3 in the window.
+    assert_eq!(lost_warming(&s, 0), LostWarming::default());
+    assert_eq!(lost_warming(&s, 1), LostWarming::default());
+    let r = fixture_report();
+    assert_eq!(r.arms[0].lost_warming, LostWarming::default());
+    assert_eq!(r.arms[1].lost_warming.gaps, 1);
+    close(r.arms[1].lost_warming.cost, 0.178_25);
+}
+
+#[test]
+fn lost_warming_a_gap_of_1801_s_or_with_a_warm_ping_is_not_lost() {
+    let gap = |next: f64, ping: bool| {
+        let mut recs = vec![
+            ask("a", None, 0.0, 90.0, vec![]),
+            ask("b", Some("a"), 10.0, 1.0, vec![]),
+        ];
+        let mut parent = "b";
+        if ping {
+            recs.push(warm_ping("w", "b", "1970-01-01T00:04:40.000Z"));
+            parent = "w";
+        }
+        recs.push(entry("u", Some(parent)));
+        recs.push(ask("c", Some("u"), next, 90.0, vec![]));
+        lost_warming(&session(recs), 0)
+    };
+    // The final answer b has the entry time 00:00:10 (10 s).
+    assert_eq!(gap(10.0 + 600.0, false).gaps, 1);
+    close(gap(10.0 + 600.0, false).cost, 0.09);
+    assert_eq!(gap(10.0 + 1_800.0, false).gaps, 1);
+    assert_eq!(gap(10.0 + 1_801.0, false), LostWarming::default());
+    assert_eq!(gap(10.0 + 330.0, false), LostWarming::default());
+    assert_eq!(gap(10.0 + 600.0, true), LostWarming::default());
+}
+
+#[test]
+fn arm_rows_only_test_mode_windows_the_values_of_the_fixture() {
+    let r = fixture_report();
+    assert_eq!(r.arms.len(), 2);
+    let on = &r.arms[0];
+    assert_eq!((on.arm, on.windows, on.requests), ("on", 2, 9));
+    // (0.15105 + 0.0138 + 0.0133375 + 0.021665 + 0.022115 + 0.171045 + 0.016175 + 0.02435 + 0.017475) / 9
+    close(on.cost_per_request.unwrap(), 0.451_012_5 / 9.0);
+    close(on.mean_context.unwrap(), 247_170.0 / 9.0);
+    close(on.requests_per_window.unwrap(), 4.5);
+    // Only C1 has compaction values: 0 re-read calls in a window of 3 assistant messages (a4, a5, a6).
+    close(on.rereads_per_100.unwrap(), 0.0);
+    // 1 recall_output call (a5) in 9 requests.
+    close(on.recalls_per_100.unwrap(), 100.0 / 9.0);
+    let off = &r.arms[1];
+    assert_eq!((off.arm, off.windows, off.requests), ("off", 1, 4));
+    close(off.cost_per_request.unwrap(), 0.392_135 / 4.0);
+    close(off.mean_context.unwrap(), 30_795.0);
+    close(off.requests_per_window.unwrap(), 4.0);
+    close(off.rereads_per_100.unwrap(), 0.0);
+    close(off.recalls_per_100.unwrap(), 0.0);
+
+    // With mode "on" in the arm record of C1, only the root window is an on window of test mode.
+    let mut recs = recs();
+    for rec in recs.iter_mut().filter(|r| r.id.as_deref() == Some("arm1")) {
+        rec.arm.as_mut().unwrap().mode = "on".to_owned();
+    }
+    let r = report(&[session(recs)]);
+    assert_eq!((r.arms[0].windows, r.arms[0].requests), (1, 5));
+    // The root window has no compaction, so no re-read value exists.
+    assert_eq!(r.arms[0].rereads_per_100, None);
+    close(r.arms[0].recalls_per_100.unwrap(), 0.0);
+    // The window table counts all modes.
+    assert_eq!(r.rows[0].windows, 2);
+}
+
+#[test]
+fn arm_rows_the_rereads_come_from_the_compaction_of_the_window() {
+    // a reads x.ts, K keeps only b, and c reads x.ts again: 1 re-read in a window of 2 assistant messages.
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![read_call("c1", "x.ts")]),
+        result("t", "a", "c1", 400),
+        ask("b", Some("t"), 10.0, 1.0, vec![]),
+        compaction_at("K", "b", "b"),
+        arm_record("r", "K", "on", "test"),
+        ask("c", Some("r"), 20.0, 90.0, vec![read_call("c2", "x.ts")]),
+        result("t2", "c", "c2", 400),
+        ask("d", Some("t2"), 30.0, 1.0, vec![]),
+    ];
+    let r = report(&[session(recs)]);
+    assert_eq!((r.arms[0].windows, r.arms[0].requests), (1, 2));
+    close(r.arms[0].rereads_per_100.unwrap(), 50.0);
+    // The root window has no arm record, so it is in no arm row.
+    assert_eq!(r.arms[1].windows, 0);
+    assert_eq!(r.arms[1].rereads_per_100, None);
+}
+
+#[test]
+fn the_text_has_the_reuse_carried_and_arm_lines_after_the_lines_of_task_8() {
+    let text = prune_text(&fixture_report());
+    let expected = "\
+Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Re-use: applied 1 of 1 items (100.0%), shadow 1 of 1 items (100.0%).
+Carried stubs: 1 windows start with 1 stubs from earlier windows (from on 1, from off 0).
+
+Arm  Windows  Requests  Cost per request  Mean context  Requests per window  Re-reads per 100  Recalls per 100  Lost warming
+on         2         9             $0.05        27,463                  4.5              0.00            11.11     0 ($0.00)
+off        1         4             $0.10        30,795                  4.0              0.00             0.00     1 ($0.18)
+";
+    assert!(text.ends_with(expected), "{text}");
+    // Without items and without test-mode windows: "-" for the values that do not exist.
+    let empty = prune_text(&report(&[]));
+    assert!(
+        empty.contains("Re-use: applied 0 of 0 items (-), shadow 0 of 0 items (-).\n"),
+        "{empty}"
+    );
+    assert!(
+        empty.contains("\non         0         0                 -             -                    -                 -                -     0 ($0.00)\n"),
+        "{empty}"
+    );
+    let json = prune_json(&fixture_report());
+    assert_eq!(json["reuse"]["applied"]["reused"], 1);
+    assert_eq!(json["reuse"]["shadow"]["items"], 1);
+    assert_eq!(json["carried"]["fromOn"], 1);
+    assert_eq!(json["lostWarming"]["off"]["gaps"], 1);
+    assert_eq!(json["arms"][0]["arm"], "on");
+    assert_eq!(json["arms"][1]["requests"], 4);
+    assert_eq!(json["arms"][1]["reReadsPer100"], 0);
 }
