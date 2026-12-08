@@ -599,7 +599,9 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		lineDue = undefined;
 		compactionProposed = false;
 		factsRead = false;
-		guarded(ctx, () => readFacts(ctx, false));
+		// Keep the last touch of this process. A short time after a request, the cache can still hold the shared prefix
+		// of the new branch. Then a prune adds a cache write (AG3: err to warm).
+		guarded(ctx, () => readFacts(ctx, true));
 	});
 	pi.on("session_compact", (event: any, ctx: any) => {
 		guarded(ctx, () => {

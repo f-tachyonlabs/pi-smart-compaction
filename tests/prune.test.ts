@@ -792,6 +792,23 @@ describe("runtime", () => {
 		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft("off", "test"), pruneDraft([item(env.sm, "t1")], { applied: false, arm: "off" })] });
 	});
 
+	test("session_tree keeps the last touch of this process: an old branch 20 s after a request is not idle", async () => {
+		const env = setup({ compaction: false, note: true });
+		// Branch 2 ends at the note. Its last assistant message is at T. Branch 1 continues with a newer answer.
+		const branch2 = env.sm.getBranch().at(-1).id;
+		finalAssistant(env.sm, T + 400_000);
+		await start(env);
+		env.clock.now = T + 410_000;
+		expect((await request(env)).result).toBeUndefined();
+		await env.pi.emit("before_provider_request", { type: "before_provider_request", payload: {} }, env.ctx);
+		await turnEnd(env, []);
+		env.sm.branch(branch2);
+		await env.pi.emit("session_tree", { type: "session_tree" }, env.ctx);
+		env.clock.now = T + 430_000;
+		expect((await request(env)).result).toBeUndefined();
+		expect(env.state.prune.coldPoints).toBe(0);
+	});
+
 	test("a cold point with no qualifying item: no change and no prune record", async () => {
 		const env = setup({ rules: { ...DEFAULT_PRUNE_RULES, pruneMinChars: 5000 } });
 		await start(env);
