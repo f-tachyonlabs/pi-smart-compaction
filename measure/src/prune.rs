@@ -390,10 +390,14 @@ pub struct PruneReport {
     pub arm_records: bool,
     /// The measured saving of the applied prunes (eng R1).
     pub saving: Saving,
-    /// The arm check of the test-mode windows. None without test-mode on windows and off windows.
+    /// The arm check of the test-mode windows. None when the check cannot run (see `arm_check_reason`).
     pub arm_check: Option<ArmCheck>,
-    /// The arm check without the windows that start with carried stubs (oracle O11). None when an arm then has no window.
+    /// Why the arm check cannot run. None when `arm_check` has a value.
+    pub arm_check_reason: Option<NoArmCheck>,
+    /// The arm check without the windows that start with carried stubs (oracle O11). None when the check cannot run.
     pub arm_check_without_carried: Option<ArmCheck>,
+    /// Why the arm check without the windows with carried stubs cannot run. None when it has a value.
+    pub arm_check_without_carried_reason: Option<NoArmCheck>,
 }
 
 /// The arm row of a window: "on", "off", or "none" (no arm record, or an arm of another value).
@@ -491,8 +495,11 @@ pub fn report(sessions: &[SessionPrune]) -> PruneReport {
         .iter()
         .any(|s| s.windows.iter().any(|w| w.arm.is_some()));
     r.saving = saving(sessions);
-    r.arm_check = arm_check(sessions, false);
-    r.arm_check_without_carried = arm_check(sessions, true);
+    (r.arm_check, r.arm_check_reason) = split(arm_check(sessions, false));
+    (
+        r.arm_check_without_carried,
+        r.arm_check_without_carried_reason,
+    ) = split(arm_check(sessions, true));
     r
 }
 
@@ -891,7 +898,9 @@ pub struct Saving {
     /// prune request (the first stubbed request) and of the later requests of the window that descend from it.
     pub gross: f64,
     /// `C_applied` of D4: for the first re-use event of each applied item, its result characters / `charsPerToken`, times
-    /// Σ of the per-token prefix prices of the later requests of the window that descend from the event request.
+    /// Σ of the per-token prefix prices of the later requests of the window that descend from the event request. The
+    /// first of these requests on a path sends the new result, so it has the cache-write price; the requests after it have
+    /// the price of their own state (see `reuse_prices`).
     pub reuse_cost: f64,
     /// D4: `C_applied × max(0, (a − s) / a)`, with `a` and `s` the re-use shares of the applied and the shadow items. 0 when
     /// `a` is 0. Without shadow items, `s` is 0.
@@ -916,6 +925,25 @@ fn prefix_prices(s: &SessionPrune, w: &Window, anchor: usize, first: bool) -> f6
         .map(|&q| {
             let u = s.recs[q].usage.as_ref().expect("a request has a usage");
             price_per_token(u, first && q == anchor)
+        })
+        .sum()
+}
+
+/// Σ of the per-token prefix prices of the good requests of the window `w` that descend from the re-use request `event`,
+/// without `event`. A request whose nearest request ancestor is `event` is the first request after the re-use on its path:
+/// the result of the re-use is new, uncached suffix there, so it has the cache-write price (`first`). Each later request has
+/// the price of its own state (cold or warm).
+fn reuse_prices(s: &SessionPrune, w: &Window, event: usize) -> f64 {
+    w.requests
+        .iter()
+        .filter(|&&q| q != event && descends_from(&s.parents, q, event))
+        .map(|&q| {
+            let u = s.recs[q].usage.as_ref().expect("a request has a usage");
+            let mut at = s.parents[q];
+            while let Some(i) = at.filter(|&i| i != event && !is_request(&s.recs[i])) {
+                at = s.parents[i];
+            }
+            price_per_token(u, at == Some(event))
         })
         .sum()
 }
@@ -950,7 +978,7 @@ pub fn saving(sessions: &[SessionPrune]) -> Saving {
         for item in reuse_items(s).iter().filter(|i| i.applied) {
             let Some(event) = &item.event else { continue };
             let chars = event.result_chars.unwrap_or(0) as f64;
-            let prices = prefix_prices(s, &s.windows[item.window], event.request, false);
+            let prices = reuse_prices(s, &s.windows[item.window], event.request);
             out.reuse_cost += tokens(chars, item.chars_per_token) * prices;
         }
         for (wi, w) in s.windows.iter().enumerate() {
@@ -989,6 +1017,33 @@ pub struct ArmCheck {
     pub hi: f64,
 }
 
+/// Why the arm check cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoArmCheck {
+    /// No test-mode on window or no test-mode off window.
+    NoWindows,
+    /// The off windows have no request cost, so the cost per request of the off windows is 0 and the percent is not defined.
+    NoOffCost,
+}
+
+impl NoArmCheck {
+    /// The reason in the text and in the JSON output.
+    pub fn reason(self) -> &'static str {
+        match self {
+            NoArmCheck::NoWindows => "no test-mode windows",
+            NoArmCheck::NoOffCost => "the off windows have no request cost",
+        }
+    }
+}
+
+/// The check and its reason as two options: one of them has a value.
+fn split(check: Result<ArmCheck, NoArmCheck>) -> (Option<ArmCheck>, Option<NoArmCheck>) {
+    match check {
+        Ok(c) => (Some(c), None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
 /// The splitmix64 generator.
 struct SplitMix64(u64);
 
@@ -1017,14 +1072,15 @@ fn percent(on: Option<f64>, off: Option<f64>) -> Option<f64> {
 
 /// The arm check of windows (request cost, requests). Each draw resamples the on windows and then the off windows, with
 /// replacement and the same counts (index `next_u64() % n`), and gives the percent of the pooled samples. splitmix64 with the
-/// seed 20261207, 2,000 draws, sorted: `lo = draws[50]`, `hi = draws[1949]`. None without on windows or off windows, or when
-/// the off windows have no cost. A draw without a value (off cost 0) does not count; with fewer than 2,000 draws, the
-/// interval uses the same shares of the sorted draws.
-pub fn bootstrap(on: &[(f64, usize)], off: &[(f64, usize)]) -> Option<ArmCheck> {
+/// seed 20261207, 2,000 draws, sorted: `lo = draws[50]`, `hi = draws[1949]`. `NoWindows` without on windows or off windows.
+/// `NoOffCost` when the off windows have no cost (the percent is not defined). A draw without a value (off cost 0) does not
+/// count; with fewer than 2,000 draws, the interval uses the same shares of the sorted draws.
+pub fn bootstrap(on: &[(f64, usize)], off: &[(f64, usize)]) -> Result<ArmCheck, NoArmCheck> {
     if on.is_empty() || off.is_empty() {
-        return None;
+        return Err(NoArmCheck::NoWindows);
     }
-    let percent_all = percent(cost_per_request(on.iter()), cost_per_request(off.iter()))?;
+    let percent_all = percent(cost_per_request(on.iter()), cost_per_request(off.iter()))
+        .ok_or(NoArmCheck::NoOffCost)?;
     let mut rng = SplitMix64(SEED);
     let mut draws: Vec<f64> = Vec::with_capacity(DRAWS);
     for _ in 0..DRAWS {
@@ -1042,11 +1098,11 @@ pub fn bootstrap(on: &[(f64, usize)], off: &[(f64, usize)]) -> Option<ArmCheck> 
         }
     }
     if draws.is_empty() {
-        return None;
+        return Err(NoArmCheck::NoOffCost);
     }
     draws.sort_by(f64::total_cmp);
     let at = |i: usize| draws[i * draws.len() / DRAWS];
-    Some(ArmCheck {
+    Ok(ArmCheck {
         percent: percent_all,
         lo: at(50),
         hi: at(1_949),
@@ -1055,7 +1111,7 @@ pub fn bootstrap(on: &[(f64, usize)], off: &[(f64, usize)]) -> Option<ArmCheck> 
 
 /// The arm check of the test-mode windows of the sessions (see `bootstrap`). With `without_carried`, the check does not use
 /// the windows that start with carried stubs (oracle O11).
-pub fn arm_check(sessions: &[SessionPrune], without_carried: bool) -> Option<ArmCheck> {
+pub fn arm_check(sessions: &[SessionPrune], without_carried: bool) -> Result<ArmCheck, NoArmCheck> {
     let (mut on, mut off) = (Vec::new(), Vec::new());
     for s in sessions {
         for (wi, w) in s.windows.iter().enumerate() {

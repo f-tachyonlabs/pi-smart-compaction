@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use crate::compaction::{CompactionValues, ToolCallValues};
 use crate::groups::{group_of, GroupValues};
 use crate::prune::{
-    ArmCheck, CauseCount, LostWarming, PruneReport, Reuse, Saving, DRAWS, IDLE_SECONDS, SEED,
+    ArmCheck, CauseCount, LostWarming, NoArmCheck, PruneReport, Reuse, Saving, DRAWS, IDLE_SECONDS,
+    SEED,
 };
 use crate::session::SessionValues;
 
@@ -314,31 +315,41 @@ pub fn prune_text(r: &PruneReport) -> String {
         }),
     ));
     match &r.arm_check {
-        None => out.push_str(&format!("{NO_ARM_CHECK}\n")),
+        None => out.push_str(&format!("{}\n", no_arm_check(r.arm_check_reason))),
         Some(c) => out.push_str(&format!(
             "{} Without the windows with carried stubs: {}\n",
             arm_check_text(c),
-            r.arm_check_without_carried
-                .as_ref()
-                .map_or("an arm has no window.".to_owned(), |c| {
-                    arm_check_text(c)["Arm check: ".len()..].to_owned()
-                }),
+            match (
+                &r.arm_check_without_carried,
+                r.arm_check_without_carried_reason
+            ) {
+                (Some(c), _) => arm_check_text(c)["Arm check: ".len()..].to_owned(),
+                (None, Some(NoArmCheck::NoOffCost)) => {
+                    format!("cannot compute: {}.", NoArmCheck::NoOffCost.reason())
+                }
+                (None, _) => "an arm has no window.".to_owned(),
+            },
         )),
     }
     if r.arm_records {
-        let (reuse, saving) = verdicts(
-            &r.reuse_applied,
-            &r.reuse_shadow,
-            &r.saving,
-            r.arm_check.as_ref(),
-        );
+        let check = r
+            .arm_check
+            .as_ref()
+            .ok_or(r.arm_check_reason.unwrap_or(NoArmCheck::NoWindows));
+        let (reuse, saving) = verdicts(&r.reuse_applied, &r.reuse_shadow, &r.saving, check);
         out.push_str(&format!("\n{reuse}\n{saving}\n"));
     }
     out
 }
 
-/// The arm check part of the saving verdict when no check exists.
-const NO_ARM_CHECK: &str = "Arm check: no test-mode windows.";
+/// The arm check text when the check cannot run: "Arm check: no test-mode windows." without test-mode on windows or off
+/// windows, else "Arm check: cannot compute: <reason>.".
+fn no_arm_check(reason: Option<NoArmCheck>) -> String {
+    match reason.unwrap_or(NoArmCheck::NoWindows) {
+        NoArmCheck::NoWindows => "Arm check: no test-mode windows.".to_owned(),
+        r => format!("Arm check: cannot compute: {}.", r.reason()),
+    }
+}
 /// The applied items that the verdict lines need (spec 7.3).
 const MIN_APPLIED: usize = 100;
 /// The shadow items that the extra re-use verdict needs (oracle O15).
@@ -380,7 +391,7 @@ pub fn verdicts(
     applied: &Reuse,
     shadow: &Reuse,
     saving: &Saving,
-    check: Option<&ArmCheck>,
+    check: Result<&ArmCheck, NoArmCheck>,
 ) -> (String, String) {
     let reuse = match extra_reuse(applied, shadow) {
         Some((points, above)) => format!(
@@ -410,7 +421,7 @@ pub fn verdicts(
             } else {
                 "not above 0"
             },
-            check.map_or(NO_ARM_CHECK.to_owned(), arm_check_text),
+            check.map_or_else(|e| no_arm_check(Some(e)), arm_check_text),
         )
     };
     (reuse, cost)
@@ -506,8 +517,10 @@ pub fn prune_json(r: &PruneReport) -> Value {
             v["draws"] = json!(DRAWS);
             v["seed"] = json!(SEED);
             v["withoutCarried"] = r.arm_check_without_carried.as_ref().map_or(Value::Null, arm_check_json);
+            v["withoutCarriedReason"] = json!(r.arm_check_without_carried_reason.map(NoArmCheck::reason));
             v
         }),
+        "armCheckReason": r.arm_check_reason.map(NoArmCheck::reason),
         "verdicts": r.arm_records.then(|| {
             let extra = extra_reuse(&r.reuse_applied, &r.reuse_shadow);
             json!({

@@ -4,8 +4,8 @@ use std::process::Command;
 use pi_compaction_measure::output::{prune_json, prune_text, verdicts};
 use pi_compaction_measure::prune::{
     arm_check, arm_rows, bootstrap, carried_stubs, lost_warming, price_per_token, report, reuse,
-    reuse_items, saving, windows, ArmCheck, Carried, LostWarming, Reuse, Saving, SessionPrune,
-    Window,
+    reuse_items, saving, windows, ArmCheck, Carried, LostWarming, NoArmCheck, Reuse, Saving,
+    SessionPrune, Window,
 };
 use pi_compaction_measure::reader::{
     read_session, ArmRec, CompactionRec, EditRec, PruneItemRec, PruneRec, Rec, ToolCall,
@@ -926,8 +926,15 @@ fn saving_the_fixture_values() {
     );
     close(s.gross, 0.010_568_181_818_181_818);
     // C_applied: the first re-use of t1 is the recall of a5 with the 3,000-character result t5. The later requests on the
-    // same descent are a6 and a8 (warm): 3,000 / 2.2 × (0.0000005 + 0.0000005) = 0.00136364.
-    close(s.reuse_cost, T1_TOKENS * (2.0 * 0.015_05 / 30_100.0));
+    // same descent are a6 and a8. a6 is the first request after the re-use: it sends the new result t5, so it pays the
+    // cache-write price: cacheWrite cost / cacheWrite = 0.00875 / 1,400 = 0.00000625. a8 is warm (cache write 300 of the
+    // context 30,410): cacheRead cost / cacheRead = 0.01505 / 30,100 = 0.0000005.
+    // C_applied = 3,000 / 2.2 × (0.00000625 + 0.0000005) = 1,363.64 × 0.00000675 = 0.00920454...
+    close(
+        s.reuse_cost,
+        T1_TOKENS * (0.008_75 / 1_400.0 + 0.015_05 / 30_100.0),
+    );
+    close(s.reuse_cost, 0.009_204_545_454_545_454);
     // The re-use shares: applied a = 1 of 1, shadow s = 1 of 1. extra = C_applied × max(0, (1 − 1) / 1) = 0.
     close(s.extra_reuse_cost, 0.0);
     // All arm records have trigger "on": no lost-warming term.
@@ -938,14 +945,24 @@ fn saving_the_fixture_values() {
     // share = 0.01056818 / 0.8431475 = 0.012534 (1.3%).
     close(s.share.unwrap(), 0.010_568_181_818_181_818 / 0.843_147_5);
 
-    // Without the bash re-run of a10, the shadow share s is 0 of 1: extra = C_applied × (1 − 0) / 1.
+    // Without the bash re-run of a10, the shadow share s is 0 of 1: extra = C_applied × (1 − 0) / 1 = 0.00920454...
+    // net = 0.01056818 − 0.00920454 = 0.00136364. share = 0.00136364 / 0.8431475 = 0.0016173 (0.2%).
     let mut recs = recs();
     for rec in recs.iter_mut().filter(|r| r.id.as_deref() == Some("a10")) {
         rec.tool_calls[0].command = Some("ls".to_owned());
     }
     let s = report(&[session(recs)]).saving;
-    close(s.extra_reuse_cost, T1_TOKENS * (2.0 * 0.015_05 / 30_100.0));
-    close(s.net, s.gross - s.extra_reuse_cost);
+    close(s.extra_reuse_cost, 0.009_204_545_454_545_454);
+    close(s.net, 0.010_568_181_818_181_818 - 0.009_204_545_454_545_454);
+    close(
+        s.net,
+        T1_TOKENS
+            * (0.168_75 / 27_000.0 - 0.008_75 / 1_400.0 + 0.015 / 30_000.0 + 0.015_05 / 30_100.0),
+    );
+    close(
+        s.share.unwrap(),
+        (0.010_568_181_818_181_818 - 0.009_204_545_454_545_454) / 0.843_147_5,
+    );
 }
 
 #[test]
@@ -1016,7 +1033,7 @@ fn arm_check_the_same_seed_gives_the_same_interval_and_no_effect_gives_an_interv
     assert!(a.lo < 0.0 && 0.0 < a.hi, "{a:?}");
     assert!(a.lo < a.percent && a.percent < a.hi, "{a:?}");
     // No off window: no check.
-    assert_eq!(bootstrap(&on, &[]), None);
+    assert_eq!(bootstrap(&on, &[]), Err(NoArmCheck::NoWindows));
     // A small case, with the values of an independent Python implementation of the same bootstrap (seed 20261207, the
     // on draw before the off draw, index next_u64() % n, sorted, draws[50] and draws[1949]).
     let small = bootstrap(
@@ -1042,10 +1059,18 @@ fn arm_check_the_same_seed_gives_the_same_interval_and_no_effect_gives_an_interv
     close(c.hi, ((0.458_09 / 8.0) / (0.392_135 / 4.0) - 1.0) * 100.0);
     // Without the windows with carried stubs, C2 is out, and the off arm has no window.
     assert_eq!(r.arm_check_without_carried, None);
-    assert_eq!(arm_check(&[session(recs())], true), None);
-    assert_eq!(arm_check(&[session(recs())], false), Some(c));
-    let none: Option<ArmCheck> = arm_check(&[], false);
-    assert_eq!(none, None);
+    assert_eq!(
+        r.arm_check_without_carried_reason,
+        Some(NoArmCheck::NoWindows)
+    );
+    assert_eq!(r.arm_check_reason, None);
+    assert_eq!(
+        arm_check(&[session(recs())], true),
+        Err(NoArmCheck::NoWindows)
+    );
+    assert_eq!(arm_check(&[session(recs())], false), Ok(c));
+    let none: Result<ArmCheck, NoArmCheck> = arm_check(&[], false);
+    assert_eq!(none, Err(NoArmCheck::NoWindows));
 }
 
 fn reuse_of(items: usize, reused: usize) -> Reuse {
@@ -1071,7 +1096,7 @@ fn verdicts_below_above_and_not_enough_data() {
         &reuse_of(100, 20),
         &reuse_of(50, 5),
         &saving_of(12.345),
-        Some(&check),
+        Ok(&check),
     );
     assert_eq!(
         reuse,
@@ -1081,20 +1106,35 @@ fn verdicts_below_above_and_not_enough_data() {
         cost,
         "Measured saving: $12.35 (12.3% of request cost) after re-use - above 0. Arm check: on +3.2% vs off, 95% interval [-1.0%, +7.5%]."
     );
-    let (reuse, _) = verdicts(&reuse_of(100, 30), &reuse_of(50, 5), &saving_of(1.0), None);
+    let (reuse, _) = verdicts(
+        &reuse_of(100, 30),
+        &reuse_of(50, 5),
+        &saving_of(1.0),
+        Err(NoArmCheck::NoWindows),
+    );
     assert_eq!(
         reuse,
         "Extra re-use: 20.0 points (100 applied items, 50 shadow items) - above the 15-point stop rule."
     );
     // Exactly 15 points is not above the stop rule.
-    let (reuse, _) = verdicts(&reuse_of(100, 25), &reuse_of(50, 5), &saving_of(1.0), None);
+    let (reuse, _) = verdicts(
+        &reuse_of(100, 25),
+        &reuse_of(50, 5),
+        &saving_of(1.0),
+        Err(NoArmCheck::NoWindows),
+    );
     assert!(
         reuse.ends_with(
             "15.0 points (100 applied items, 50 shadow items) - below the 15-point stop rule."
         ),
         "{reuse}"
     );
-    let (reuse, cost) = verdicts(&reuse_of(99, 20), &reuse_of(50, 5), &saving_of(1.0), None);
+    let (reuse, cost) = verdicts(
+        &reuse_of(99, 20),
+        &reuse_of(50, 5),
+        &saving_of(1.0),
+        Err(NoArmCheck::NoWindows),
+    );
     assert_eq!(
         reuse,
         "Extra re-use: not enough data yet (99 of 100 applied, 50 of 50 shadow items)."
@@ -1103,13 +1143,23 @@ fn verdicts_below_above_and_not_enough_data() {
         cost,
         "Measured saving: not enough data yet (99 of 100 applied items)."
     );
-    let (reuse, _) = verdicts(&reuse_of(100, 20), &reuse_of(49, 5), &saving_of(1.0), None);
+    let (reuse, _) = verdicts(
+        &reuse_of(100, 20),
+        &reuse_of(49, 5),
+        &saving_of(1.0),
+        Err(NoArmCheck::NoWindows),
+    );
     assert_eq!(
         reuse,
         "Extra re-use: not enough data yet (100 of 100 applied, 49 of 50 shadow items)."
     );
     // Net 0 or less: not above 0. No test-mode off window: no arm check.
-    let (_, cost) = verdicts(&reuse_of(100, 20), &reuse_of(49, 5), &saving_of(0.0), None);
+    let (_, cost) = verdicts(
+        &reuse_of(100, 20),
+        &reuse_of(49, 5),
+        &saving_of(0.0),
+        Err(NoArmCheck::NoWindows),
+    );
     assert_eq!(
         cost,
         "Measured saving: $0.00 (0.0% of request cost) after re-use - not above 0. Arm check: no test-mode windows."
@@ -1118,7 +1168,7 @@ fn verdicts_below_above_and_not_enough_data() {
         &reuse_of(100, 20),
         &reuse_of(0, 0),
         &saving_of(-2.5),
-        Some(&check),
+        Ok(&check),
     );
     assert!(cost.starts_with("Measured saving: $-2.50 (-2.5% of request cost) after re-use - not above 0. Arm check: on +3.2%"), "{cost}");
 
@@ -1140,6 +1190,87 @@ fn verdicts_below_above_and_not_enough_data() {
     );
     assert_eq!(prune_json(&r)["verdicts"], serde_json::Value::Null);
     assert_eq!(prune_json(&r)["armCheck"], serde_json::Value::Null);
+    assert_eq!(prune_json(&r)["armCheckReason"], "no test-mode windows");
+}
+
+#[test]
+fn arm_check_the_off_windows_have_no_request_cost_gives_a_true_reason() {
+    // The test-mode windows exist (on: root and C1; off: C2), but the requests of C2 (a9 to a12) cost 0. The cost per
+    // request of the off windows is 0, so the percent is not defined. The reason is not "no test-mode windows".
+    let mut free = recs();
+    for rec in free.iter_mut() {
+        if ["a9", "a10", "a11", "a12"].contains(&rec.id.as_deref().unwrap_or("")) {
+            rec.usage.as_mut().unwrap().cost = 0.0;
+        }
+    }
+    let r = report(&[session(free.clone())]);
+    assert_eq!(r.arm_check, None);
+    assert_eq!(r.arm_check_reason, Some(NoArmCheck::NoOffCost));
+    assert_eq!(
+        arm_check(&[session(free)], false),
+        Err(NoArmCheck::NoOffCost)
+    );
+    assert_eq!(
+        bootstrap(&[(1.0, 1)], &[(0.0, 2)]),
+        Err(NoArmCheck::NoOffCost)
+    );
+    let text = prune_text(&r);
+    assert!(
+        text.contains("\nArm check: cannot compute: the off windows have no request cost.\n"),
+        "{text}"
+    );
+    assert!(!text.contains("no test-mode windows"), "{text}");
+    let json = prune_json(&r);
+    assert_eq!(json["armCheck"], serde_json::Value::Null);
+    assert_eq!(
+        json["armCheckReason"],
+        "the off windows have no request cost"
+    );
+    // The saving verdict line gives the same reason.
+    let (_, cost) = verdicts(
+        &reuse_of(100, 20),
+        &reuse_of(50, 5),
+        &saving_of(1.0),
+        Err(NoArmCheck::NoOffCost),
+    );
+    assert!(
+        cost.ends_with(
+            "after re-use - above 0. Arm check: cannot compute: the off windows have no request cost."
+        ),
+        "{cost}"
+    );
+
+    // Without the windows with carried stubs: the root window is off and its requests cost 0, C2 (off, cost above 0) has
+    // a carried stub. The full check exists (off: root and C2), the check without carried stubs has only root.
+    let mut recs = recs();
+    for rec in recs.iter_mut() {
+        let id = rec.id.as_deref().unwrap_or("");
+        if id == "arm0" {
+            rec.arm.as_mut().unwrap().arm = "off".to_owned();
+        }
+        if ["a0", "a0b", "a1", "a2", "a3"].contains(&id) {
+            rec.usage.as_mut().unwrap().cost = 0.0;
+        }
+    }
+    let r = report(&[session(recs)]);
+    assert!(r.arm_check.is_some());
+    assert_eq!(r.arm_check_reason, None);
+    assert_eq!(
+        r.arm_check_without_carried_reason,
+        Some(NoArmCheck::NoOffCost)
+    );
+    let text = prune_text(&r);
+    assert!(
+        text.contains(" Without the windows with carried stubs: cannot compute: the off windows have no request cost.\n"),
+        "{text}"
+    );
+    let json = prune_json(&r);
+    assert_eq!(json["armCheck"]["withoutCarried"], serde_json::Value::Null);
+    assert_eq!(
+        json["armCheck"]["withoutCarriedReason"],
+        "the off windows have no request cost"
+    );
+    assert_eq!(json["armCheckReason"], serde_json::Value::Null);
 }
 
 #[test]
@@ -1176,7 +1307,8 @@ fn cli_prune_on_the_fixture_gives_expected_prune_txt_and_the_json_has_the_same_n
     }
     // Money has 6 decimals at most.
     assert_eq!(v["saving"]["gross"], 0.010_568);
-    assert_eq!(v["saving"]["reuseCost"], 0.001_364);
+    // C_applied = 3,000 / 2.2 × (0.00875 / 1,400 + 0.01505 / 30,100) = 0.00920454... → 0.009205.
+    assert_eq!(v["saving"]["reuseCost"], 0.009_205);
     assert_eq!(v["saving"]["extraReuseCost"], 0);
     assert_eq!(v["saving"]["lostWarmingCost"], 0);
     assert_eq!(v["saving"]["net"], 0.010_568);
@@ -1193,6 +1325,8 @@ fn cli_prune_on_the_fixture_gives_expected_prune_txt_and_the_json_has_the_same_n
     assert_eq!(c["draws"], 2_000);
     assert_eq!(c["seed"], 20_261_207);
     assert_eq!(c["withoutCarried"], serde_json::Value::Null);
+    assert_eq!(c["withoutCarriedReason"], "no test-mode windows");
+    assert_eq!(v["armCheckReason"], serde_json::Value::Null);
     assert_eq!(v["verdicts"]["extraReuse"], "not enough data");
     assert_eq!(v["verdicts"]["extraReusePoints"], serde_json::Value::Null);
     assert_eq!(v["verdicts"]["saving"], "not enough data");

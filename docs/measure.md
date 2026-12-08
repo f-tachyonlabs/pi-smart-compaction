@@ -126,7 +126,7 @@ The lines of the report, in order:
 | `Carried stubs:` | The windows that start with stubs from an earlier window, and the arm of the window that wrote each stub. pi keeps the edits of the entries that a compaction keeps. |
 | Arm table | For the windows whose arm record has mode `test`: windows, requests, cost per request, mean context, requests per window, re-reads per 100 requests (see "Columns"), `recall_output` calls per 100 requests, and the lost warming. |
 | `Saving:` | The parts of the measured saving (see below). |
-| `Arm check:` | The cost per request of the `on` windows against the `off` windows, with the 95% interval, also without the windows with carried stubs. `Arm check: no test-mode windows.` when an arm has no test-mode window. |
+| `Arm check:` | The cost per request of the `on` windows against the `off` windows, with the 95% interval, also without the windows with carried stubs. `Arm check: no test-mode windows.` when an arm has no test-mode window. `Arm check: cannot compute: the off windows have no request cost.` when the test-mode `off` windows have a request cost of 0: then the percentage is not defined. |
 | Verdict lines | `Extra re-use:` and `Measured saving:` (see below). Only when the data has arm records. |
 
 **Lost warming.** A final answer (stop reason `stop`), then the next request on the same path in the same window, with more than 330 s and at most 1,800 s between them, and no warm ping between them. The cost is the cache-write cost of the next request. A gap across a compaction does not count: the first request after a compaction is cold for another cause.
@@ -134,7 +134,7 @@ The lines of the report, in order:
 **Measured saving.**
 
 - Gross: for each applied record, the removed tokens (characters / `charsPerToken`) times the sum of the per-token prices that the requests paid for their prefix. The requests are the prune request and the later requests of the same window that descend from it. The prune request, and each cold request, uses the cache-write price (`cost.cacheWrite` / `cacheWrite`). A warm request uses the cache-read price (`cost.cacheRead` / `cacheRead`).
-- Re-use cost: for the first re-use of each applied item, the tokens of its tool result times the sum of the per-token prices of the later requests of the window on the same path.
+- Re-use cost: for the first re-use of each applied item, the tokens of its tool result times the sum of the per-token prices of the later requests of the window on the same path. The first later request on the path sends the new tool result, so it pays the cache-write price for these tokens. Each request after it uses the price of its own state (cold: the cache-write price, warm: the cache-read price).
 - Extra re-use cost: the re-use cost × (a − s) / a, with a and s the re-use shares of the applied and the shadow items. It is 0 when a is 0 or s is more than a.
 - Lost warming with trigger off: the lost warming of the windows whose arm record has `trigger` `off`. With `trigger` on, the term is 0.
 - Net: gross − extra re-use cost − lost warming with trigger off. The share is the net divided by the request cost of the windows with an arm record.
@@ -147,7 +147,7 @@ The lines of the report, in order:
 - `Measured saving: $<x> (<y>% of request cost) after re-use - <above 0 | not above 0>. Arm check: ...` Below 100 applied items, the line says `not enough data yet`.
 - The on rule: when the net saving is above 0 and the extra re-use is at most 15 points, set `prune` to `on`. Else, examine the numbers before you decide. If the arm check interval is fully above 0 (`on` costs more), examine the numbers before you decide.
 
-With `--json`, the prune report is one object with the keys `sessions`, `windows`, `coldRequests`, `prunes`, `shadow`, `wrongGuesses`, `reuse`, `carried`, `lostWarming`, `arms`, `saving`, `armCheck`, and `verdicts`. The values are the same as in the text. Costs are in dollars, rounded to 6 decimals. Shares, percentages and means are not rounded. `armCheck` is `null` without test-mode `on` and `off` windows, and has `withoutCarried`. `verdicts` is `null` without arm records. Else it has `extraReuse` (`below`, `above`, or `not enough data`), `extraReusePoints`, and `saving` (`above 0`, `not above 0`, or `not enough data`).
+With `--json`, the prune report is one object with the keys `sessions`, `windows`, `coldRequests`, `prunes`, `shadow`, `wrongGuesses`, `reuse`, `carried`, `lostWarming`, `arms`, `saving`, `armCheck`, and `verdicts`. The values are the same as in the text. Costs are in dollars, rounded to 6 decimals. Shares, percentages and means are not rounded. `armCheck` is `null` when the check cannot run. Then `armCheckReason` gives the reason: `no test-mode windows` (no test-mode `on` window or no test-mode `off` window) or `the off windows have no request cost`. Else `armCheckReason` is `null`. `armCheck` has `withoutCarried`, and `withoutCarriedReason` with the same reasons when `withoutCarried` is `null`. `verdicts` is `null` without arm records. Else it has `extraReuse` (`below`, `above`, or `not enough data`), `extraReusePoints`, and `saving` (`above 0`, `not above 0`, or `not enough data`).
 
 ## Exit codes
 
