@@ -162,6 +162,11 @@ export interface BranchFacts {
 	lastTouchMs: number | undefined;
 	/** True if an arm record comes after the latest compaction entry (or anywhere, without a compaction). */
 	armRecorded: boolean;
+	/**
+	 * The arm of the latest arm record of the current window, if its value is "on" or "off". A fork or a clone copies
+	 * this record into a new session id; the window keeps this arm, not the hash of the new id.
+	 */
+	arm?: "on" | "off";
 	/** True if the branch holds a prune record with applied not false. */
 	applied: boolean;
 }
@@ -176,6 +181,7 @@ export function branchFacts(branch: any[], sessionId: string): BranchFacts {
 			facts.postCompaction = true;
 			facts.windowKey = String(entry.id);
 			facts.armRecorded = false;
+			facts.arm = undefined;
 		} else if (entry?.type === "message" && entry.message?.role === "assistant") {
 			facts.postCompaction = false;
 			const time = entry.message.timestamp;
@@ -185,6 +191,8 @@ export function branchFacts(branch: any[], sessionId: string): BranchFacts {
 			if (Number.isFinite(time)) lastWarm = time;
 		} else if (entry?.type === "custom" && entry.customType === ARM_TYPE) {
 			facts.armRecorded = true;
+			const arm = entry.data?.arm;
+			facts.arm = arm === "on" || arm === "off" ? arm : undefined;
 		} else if (entry?.type === "custom" && entry.customType === PRUNE_TYPE && entry.data?.applied !== false) {
 			facts.applied = true;
 		}
@@ -400,6 +408,8 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 	let postCompaction = false;
 	let windowKey: string | undefined;
 	let armRecorded = false;
+	/** The arm of the arm record of the current window, if the window has one. */
+	let recordedArm: "on" | "off" | undefined;
 	let lastTouchMs: number | undefined;
 	/** True after the trigger proposed a compaction: the next request reads the branch facts again. */
 	let compactionProposed = false;
@@ -409,7 +419,8 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 
 	const counts = () => (state.prune ??= { coldPoints: 0, items: 0, chars: 0, recalls: 0 });
 	const sessionIdOf = (ctx: any) => String(ctx.sessionManager.getSessionId());
-	const armFor = (ctx: any): "on" | "off" => (mode === "on" ? "on" : armOf(sessionIdOf(ctx), windowKey ?? sessionIdOf(ctx)));
+	/** In test mode: the arm of the arm record of the window. Only a window without a record uses the hash (armOf). */
+	const armFor = (ctx: any): "on" | "off" => (mode === "on" ? "on" : (recordedArm ?? armOf(sessionIdOf(ctx), windowKey ?? sessionIdOf(ctx))));
 
 	/** Set the facts from the active branch. keepTouch keeps a later last touch of this process. */
 	const readFacts = (ctx: any, keepTouch: boolean) => {
@@ -417,6 +428,9 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		postCompaction = facts.postCompaction;
 		windowKey = facts.windowKey;
 		armRecorded = facts.armRecorded;
+		recordedArm = facts.arm;
+		// In test mode, the status shows the recorded arm at once.
+		if (mode === "test" && facts.arm) counts().arm = facts.arm;
 		const touches = [facts.lastTouchMs, keepTouch ? lastTouchMs : undefined].filter((time): time is number => time !== undefined);
 		lastTouchMs = touches.length > 0 ? Math.max(...touches) : undefined;
 		factsRead = true;
@@ -553,6 +567,7 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		// The state changes only after all the drafts are made: an error above changes nothing.
 		if (recordArm) {
 			armRecorded = true;
+			recordedArm = recordArm;
 			// The status shows the arm of the current window, also when the window had no cold point.
 			counts().arm = recordArm;
 		}
@@ -569,7 +584,7 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		return undefined;
 	});
 	pi.on("session_start", (_event: any, ctx: any) => {
-		// New counts. The arm of the window is not known until a cold point or the arm record.
+		// New counts. The arm of the window is not known until the arm record on the branch, a cold point or a new arm record.
 		state.prune = { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
 		pending = undefined;
 		lineDue = undefined;
@@ -596,6 +611,7 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 			postCompaction = true;
 			windowKey = String(id);
 			armRecorded = false;
+			recordedArm = undefined;
 			factsRead = true;
 		});
 	});

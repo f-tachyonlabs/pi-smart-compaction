@@ -204,18 +204,23 @@ describe("pure", () => {
 		expect(branchFacts(sm.getBranch(), id).lastTouchMs).toBe(Date.parse(warm.timestamp));
 
 		sm.appendCustomEntry(ARM_TYPE, { arm: "on" });
-		expect(branchFacts(sm.getBranch(), id).armRecorded).toBe(true);
+		expect(branchFacts(sm.getBranch(), id)).toMatchObject({ armRecorded: true, arm: "on" });
 		sm.appendCustomEntry(PRUNE_TYPE, { applied: false });
 		expect(branchFacts(sm.getBranch(), id).applied).toBe(false);
 
 		const c1 = sm.appendCompaction("summary", resultEntry(sm, "t3"), 1000);
 		facts = branchFacts(sm.getBranch(), id);
 		expect(facts).toMatchObject({ postCompaction: true, windowKey: c1, armRecorded: false, applied: false });
+		expect(facts.arm).toBeUndefined();
 
 		sm.appendCustomEntry(ARM_TYPE, { arm: "off" });
 		sm.appendCustomEntry(PRUNE_TYPE, { applied: true });
 		facts = branchFacts(sm.getBranch(), id);
-		expect(facts).toMatchObject({ postCompaction: true, windowKey: c1, armRecorded: true, applied: true });
+		expect(facts).toMatchObject({ postCompaction: true, windowKey: c1, armRecorded: true, applied: true, arm: "off" });
+		// An arm record with a bad arm value: the window has a record, but no known arm.
+		const bad = branchFacts([...sm.getBranch(), { type: "custom", customType: ARM_TYPE, data: { arm: "both" } }], id);
+		expect(bad.armRecorded).toBe(true);
+		expect(bad.arm).toBeUndefined();
 
 		const later = Date.parse(warm.timestamp) + 60_000;
 		sm.appendMessage({ role: "user", content: [{ type: "text", text: "go" }], timestamp: later });
@@ -737,6 +742,54 @@ describe("runtime", () => {
 		const record = drafts.find((draft: any) => draft.customType === ARM_TYPE);
 		expect(record?.data.arm).toMatch(/^(on|off)$/);
 		expect(env.state.prune.arm).toBe(record.data.arm);
+	});
+
+	test("test mode, a fork or clone: the window keeps the arm of its copied arm record", async () => {
+		// A fork copies the arm record with the same entry ids into a new session id. The hash of the new id can give the other arm.
+		for (const [hash, recorded] of [
+			["on", "off"],
+			["off", "on"],
+		] as const) {
+			const env = setup({ mode: "test", arm: hash });
+			expect(armOf(env.sessionId as string, env.compactionId as string)).toBe(hash);
+			env.sm.appendCustomEntry(ARM_TYPE, armDraft(recorded, "test").data);
+			await start(env);
+			const { input, result } = await request(env);
+			expect(env.state.prune).toMatchObject({ coldPoints: 1, arm: recorded });
+			if (recorded === "on") {
+				expectStubbed(env, input, result);
+				expect(await turnEnd(env, [])).toEqual({ entries: [pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+			} else {
+				expect(result).toBeUndefined();
+				expect(await turnEnd(env, [])).toEqual({ entries: [pruneDraft([item(env.sm, "t1")], { applied: false, arm: "off" })] });
+			}
+		}
+	});
+
+	test("test mode: session_start and session_tree on a branch with an arm record show the recorded arm", async () => {
+		const resumed = setup({ mode: "test", arm: "on" });
+		resumed.sm.appendCustomEntry(ARM_TYPE, armDraft("off", "test").data);
+		await start(resumed);
+		expect(resumed.state.prune.arm).toBe("off");
+
+		const env = setup({ mode: "test", arm: "on" });
+		const leaf = env.sm.getBranch().at(-1).id;
+		env.sm.appendCustomEntry(ARM_TYPE, armDraft("off", "test").data);
+		env.sm.branch(leaf);
+		await start(env);
+		expect(env.state.prune.arm).toBeUndefined();
+		env.sm.branch(env.sm.getEntries().at(-1).id);
+		await env.pi.emit("session_tree", { type: "session_tree" }, env.ctx);
+		expect(env.state.prune.arm).toBe("off");
+	});
+
+	test("test mode, a window without an arm record: the hash selects the arm", async () => {
+		const env = setup({ mode: "test", arm: "off" });
+		await start(env);
+		expect(env.state.prune.arm).toBeUndefined();
+		expect((await request(env)).result).toBeUndefined();
+		expect(env.state.prune).toMatchObject({ coldPoints: 1, arm: "off" });
+		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft("off", "test"), pruneDraft([item(env.sm, "t1")], { applied: false, arm: "off" })] });
 	});
 
 	test("a cold point with no qualifying item: no change and no prune record", async () => {
