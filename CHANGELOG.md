@@ -2,6 +2,39 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
+## 0.2.0 (2026-12-08)
+
+### What changes for you
+
+- Install the new tag, then run `/reload`. pi replaces the old entry:
+
+  ```
+  pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
+  ```
+
+- Nothing else changes until you set the new `prune` switch. Its default is `off`. With `prune` off, a session without a prune sends the same requests as with 0.1.3. You do not need to run `apply` again: the policy did not change.
+- To turn the prune on, add `"prune": "on"` (or `"prune": "test"`) to `<agent dir>/smart-compaction.json`, or set `PI_SMART_COMPACTION_PRUNE=on`. Then run `/reload`, and run `/smart-compaction`. See "Prune old tool output (off by default)" in the README.
+- The status of `/smart-compaction` has one more line: `Prune: off.` (or the prune mode and the counts of this session).
+- If you go back to 0.1.x after a prune, the placeholders stay in the sessions, but `recall_output` is not available. The model then cannot get the pruned output back. It can run the tool call again.
+
+### Added
+
+- The `prune` switch (`off`, `test`, `on`; variable `PI_SMART_COMPACTION_PRUNE`; file key `"prune"`). At a cold-cache point (the first request after a compaction, or a request after an idle gap longer than the cache lifetime), the package replaces old, large tool results with a placeholder. At the next completed step, it writes the placeholders to the session file as edits, with a `smart-compaction:prune` record.
+- `test` mode: the package selects `on` or `off` for each window, and records the arm (`smart-compaction:prune-arm`). An `off` window records the items that it would prune, and does not change the request.
+- The prune rules `pruneAfterRequests` (5, from 1 to 100), `pruneMinChars` (2,200, from 200 to 1,000,000), and `pruneIdleMarginSeconds` (30, from 0 to 3,600) in `config.json` and `smart-compaction.json`. They are not part of the policy of `apply`.
+- The `recall_output` tool: it returns the full output of a pruned tool result. With `prune` off, the package registers it only in a session that has a prune.
+- A prune line after each prune: `smart-compaction: pruned <n> old tool outputs, …`.
+- The codes `SC_PRUNE_FAILED` (with the first 2 stack frames of the package) and `SC_RECALL_UNKNOWN`.
+- `/smart-compaction details` shows the prune switch and the prune rules with their sources. With `prune` set to `test` or `on`, the status names other extensions with "prune" in the name of a command or a tool.
+- `pi-compaction-measure --prune`: a report of the windows of each arm, the cold requests by cause, the prunes, the re-use of pruned items, the measured saving, an arm check with a 95% interval, and two verdict lines. Without `--prune`, the output does not change.
+- `scripts/prune-check.ts`: runs real pi on a fake Anthropic server, and checks the placeholders, the session entries, and that `prune` off sends the same requests as v0.1.3. It runs in `bun run check` and in CI.
+- The results issue template asks for the prune report when `prune` was `test` or `on`.
+
+### Changed
+
+- The short status always has the prune line.
+- The `cargo install` command in the docs uses `--tag v0.2.0 --locked`.
+
 ## 0.1.3 (2026-12-06)
 
 ### What changes for you

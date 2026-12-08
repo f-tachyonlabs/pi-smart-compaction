@@ -4,8 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { CODES } from "../lib/codes.ts";
-import { runStatus } from "../lib/command.ts";
+import { pruneStatusLine, runStatus } from "../lib/command.ts";
 import { DEFAULT_POLICY, DEFAULT_PRUNE_RULES } from "../lib/policy.ts";
+import { describeCall, pruneLine, recallUnknownText, stubText } from "../lib/prune.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import { resultLine } from "../lib/result-line.ts";
 import type { ExtensionState } from "../lib/shared.ts";
@@ -132,6 +133,41 @@ describe("README", () => {
 
 		test("measure: the table of the two fixture sessions", () => {
 			expect(sample("measure")).toBe(read("measure/tests/fixtures/expected-table.txt").replace(/\n$/, ""));
+		});
+
+		const PLACEHOLDER_ID = "a1b2c3d4";
+
+		test("prune-status: prune on from the file, with 2 cold points, 14 items, 52,000 characters, and 1 recall", () => {
+			const state = {
+				switches: { ...DEFAULT_SWITCHES, prune: "on" },
+				switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default", prune: "file" },
+				prune: { coldPoints: 2, items: 14, chars: 52_000, recalls: 1, arm: "on" },
+			} as unknown as ExtensionState;
+			expect(sample("prune-status")).toBe(pruneStatusLine(state));
+		});
+
+		test("prune-placeholder: the placeholder of a bash result of 12,345 characters", () => {
+			const description = describeCall({ name: "bash", arguments: { command: "npm test" } });
+			expect(sample("prune-placeholder")).toBe(stubText("bash", description, 12_345, PLACEHOLDER_ID));
+		});
+
+		test("prune-line: the prune line of 14 items and 52,000 characters after a compaction", () => {
+			expect(sample("prune-line")).toBe(pruneLine(14, 52_000, "compaction", null));
+		});
+
+		test("recall: a recall_output call with the id of the placeholder sample", () => {
+			const call = JSON.parse(sample("recall") ?? "");
+			expect(call.name).toBe("recall_output");
+			expect(call.arguments).toEqual({ id: PLACEHOLDER_ID });
+			expect(sample("prune-placeholder")).toContain(`id "${call.arguments.id}"`);
+		});
+
+		test("recall-unknown: the error result of recall_output for an unknown id", () => {
+			expect(sample("recall-unknown")).toBe(recallUnknownText("zzzzzzzz"));
+		});
+
+		test("prune-report: the prune report of the fixture session", () => {
+			expect(sample("prune-report")).toBe(read("measure/tests/fixtures/expected-prune.txt").replace(/\n$/, ""));
 		});
 	});
 });

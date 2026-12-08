@@ -1,18 +1,18 @@
 # pi-smart-compaction
 
-Better compaction for the [pi](https://github.com/earendil-works/pi) coding agent: summaries that fit, context notes, a `compact_context` tool, a summary from the prompt cache, and old reasoning removed from Anthropic requests.
+Better compaction for the [pi](https://github.com/earendil-works/pi) coding agent: summaries that fit, context notes, a `compact_context` tool, a summary from the prompt cache, old reasoning removed from Anthropic requests, and (off by default) old tool output removed at cold-cache points.
 
 ## Quick start
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.3
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
 /reload
 /smart-compaction
 ```
 
 Run the first line in a shell. Then, in pi, run `/reload` (or start a new session), and run `/smart-compaction`. The status shows the parts that are on for the current model.
 
-All parts except the threshold are on after the install. The package does not change your `settings.json` until you run `/smart-compaction apply`. See [The 60% threshold (opt-in)](#the-60-threshold-opt-in).
+All parts except the threshold and the prune are on after the install. The package does not change your `settings.json` until you run `/smart-compaction apply`. See [The 60% threshold (opt-in)](#the-60-threshold-opt-in).
 
 ## What it does
 
@@ -23,6 +23,7 @@ All parts except the threshold are on after the install. The package does not ch
 | `compact_context` tool | Let the model compact at a natural break, for example at the end of a task, before pi compacts at its threshold. | Models with a known window, when automatic compaction is on. |
 | Cached summary | Write the summary of `compact_context` from the prompt cache. A cache read costs much less than new input (5% of the input price for Claude Opus 5.5). | Anthropic models with a cache price (`anthropic-messages` API). Other models use the pi summary. |
 | Reasoning removal | Remove the thinking blocks of earlier answers from each request, and keep the cache. | Anthropic models with adaptive thinking (`anthropic-messages` API). |
+| Prune (off by default) | Replace old, large tool output with a placeholder at cold-cache points. The model can get the output back with `recall_output`. | All models after a compaction. After an idle gap: models with a known cache lifetime. |
 
 ## The 60% threshold (opt-in)
 
@@ -56,7 +57,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 
 <!-- sample: status -->
 ```
-smart-compaction 0.1.3: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+smart-compaction 0.2.0: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
 Prune: off.
 ```
@@ -111,6 +112,7 @@ Each part has a switch. Set a switch with an environment variable or in the file
 | `trigger` | `PI_SMART_COMPACTION_TRIGGER` | `on`, `off` | `off`: no context notes and no `compact_context` tool. |
 | `reasoning` | `PI_SMART_COMPACTION_REASONING` | `remove`, `keep` | `keep`: requests keep all reasoning blocks. |
 | `cachedSummary` | `PI_SMART_COMPACTION_CACHED_SUMMARY` | `on`, `off` | `off`: `compact_context` uses only the pi summary. |
+| `prune` | `PI_SMART_COMPACTION_PRUNE` | `off`, `test`, `on` | `on`: old, large tool output goes out of the context at cold-cache points. `test`: the same, but only in about half of the windows. See [Prune old tool output (off by default)](#prune-old-tool-output-off-by-default). |
 
 An unknown value gives one warning (`SC_SWITCH_VALUE`), and the next source applies. Run `/reload` after a change of the file. `/smart-compaction details` shows the value and the source of each switch.
 
@@ -139,6 +141,150 @@ The file can also change the policy keys of `config.json`. Example:
 | `noteGrowthFactor` | 1.5 | After a compaction, a note counts only if it is at least this factor times the first size. |
 
 A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package value applies. For a bad `ceilingPercent` or `maxPercent`, only that key gets the package value; the other keys of the file apply. After a change of a policy key, run `/smart-compaction apply` again.
+
+## Prune old tool output (off by default)
+
+Old tool output fills a large part of a long context. The `prune` switch removes old, large tool results from the context. Each removed result gets a short placeholder. The model can get the full output back with the `recall_output` tool. The session file keeps the full output.
+
+The package prunes only at a cold point. A cold point is a request that must write the full prompt cache again:
+
+- The first request after a compaction. This includes pi's threshold compaction, `/compact`, `compact_context`, and the recovery after an overflow.
+- A request after an idle gap that is longer than the cache lifetime of the model plus `pruneIdleMarginSeconds`. This rule applies only when the context already has a compaction summary or a custom message (for example, a context note). A model without a cache lifetime gets only the first rule.
+
+The cost rule: at a cold point, the request writes the full cache anyway, so the prune adds no cache write.
+
+A tool result is pruned when all of these are true:
+
+- More than `pruneAfterRequests` answers of the model come after it.
+- Its text has `pruneMinChars` characters or more.
+- It has no image.
+- Another extension did not edit it.
+
+The package never prunes user messages, answers of the model, summaries, or custom messages. At the next completed step, the package writes each placeholder to the session file as an edit (`context_edit`). It also writes a record (`smart-compaction:prune`). The later requests then send the same placeholder, and the cache stays valid.
+
+### Turn it on
+
+1. Install this version:
+
+   ```
+   pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
+   ```
+
+2. Add `"prune": "on"` to `<agent dir>/smart-compaction.json`. Or set the variable `PI_SMART_COMPACTION_PRUNE=on`.
+3. In pi, run `/reload`.
+4. In pi, run `/smart-compaction`. The status shows the prune line.
+
+You do not need to run `apply` for the prune. The status line, with the counts of this session:
+
+<!-- sample: prune-status -->
+```
+Prune: on ("prune": "on" in smart-compaction.json). This session: 2 cold points, 14 items pruned, 52,000 characters removed, 1 recall.
+```
+
+The first prune occurs at the next cold point. After each prune, the package shows this line:
+
+<!-- sample: prune-line -->
+```
+smart-compaction: pruned 14 old tool outputs, 52,000 characters (~23,636 tokens), at a cold cache (after compaction).
+```
+
+The token count is an estimate (2.2 characters for each token). Without a UI (for example, in print mode), the package shows no line.
+
+The model sees a placeholder in place of the tool result:
+
+<!-- sample: prune-placeholder -->
+```
+[smart-compaction: tool output removed to save context. Tool: bash. Command: npm test. Size: 12,345 characters. To see it again, call recall_output with id "a1b2c3d4".]
+```
+
+For `bash`, the placeholder shows the first 80 characters of the command. For `read`, it shows the path. To get the output back, the model calls `recall_output` with the id:
+
+<!-- sample: recall -->
+```
+{"name": "recall_output", "arguments": {"id": "a1b2c3d4"}}
+```
+
+The result is the full text of the tool result. For an id that is not a pruned output on the active branch, the result is an error, and the model gets no text of the entry:
+
+<!-- sample: recall-unknown -->
+```
+No pruned output has the id "zzzzzzzz" on this branch. Use the id from a placeholder, or run the tool call again. (SC_RECALL_UNKNOWN)
+```
+
+To turn the prune off, set `prune` to `off`, and run `/reload`. The placeholders stay in the sessions that have them. In such a session, the package registers `recall_output` also with `prune` off, so the model can still get the output back.
+
+### Test mode
+
+With `"prune": "test"`, the package selects `on` or `off` for each window. A window starts at the start of a session and after each compaction. The selection comes from the session and the window, so a restart or `/tree` in the same window gives the same value. About half of the windows are `on`.
+
+- In an `on` window, the package prunes as with `"prune": "on"`.
+- In an `off` window, the request does not change. The package records the items that it would prune (`applied: false`). The model does not see this record.
+- `recall_output` is available in all windows, so the tool list (and the cache) is the same in both arms.
+- In test mode, the status line also shows the arm of the current window.
+
+After about one week, compare the two arms with the measure tool:
+
+```
+pi-compaction-measure --prune --since 2026-12-08
+```
+
+Use the date of your change of the switch. The report shows only counts and costs. It shows no tool output and no paths. The numbers below come from a test file of the repo (`measure/tests/fixtures`), not from real sessions:
+
+<!-- sample: prune-report -->
+```
+Prune report: 1 sessions, 3 windows (on 2, off 1, none 0).
+
+Arm   Windows  Requests  Mean context  Request cost  Warm-ping cost
+on          2         9        27,463         $0.45           $0.01
+off         1         4        30,795         $0.39           $0.00
+none        0         0             -         $0.00           $0.00
+
+Cold requests: post-compaction 2 ($0.34), idle 1 ($0.18), other 1 ($0.15). Idle means more than 330 s since the last request or warm ping.
+Prunes: 1 records, 1 items, 3,000 characters (compaction 1, idle 0). Shadow: 1 records, 1 items.
+Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Re-use: applied 1 of 1 items (100.0%), shadow 1 of 1 items (100.0%).
+Carried stubs: 1 windows start with 1 stubs from earlier windows (from on 1, from off 0).
+
+Arm  Windows  Requests  Cost per request  Mean context  Requests per window  Re-reads per 100  Recalls per 100  Lost warming
+on         2         9             $0.05        27,463                  4.5              0.00            11.11     0 ($0.00)
+off        1         4             $0.10        30,795                  4.0              0.00             0.00     1 ($0.18)
+
+Saving: gross $0.01, re-use cost $0.01, extra re-use $0.00, lost warming with trigger off $0.00, net $0.01 (1.3% of the request cost of the windows with an arm record).
+Arm check: on -48.9% vs off, 95% interval [-54.7%, -41.6%]. Without the windows with carried stubs: an arm has no window.
+
+Extra re-use: not enough data yet (1 of 100 applied, 1 of 50 shadow items).
+Measured saving: not enough data yet (1 of 100 applied items).
+```
+
+The last two lines are the verdict lines:
+
+- `Extra re-use` is the re-use share of the pruned items minus the re-use share of the items that the `off` windows recorded, in percentage points. A re-use is a `recall_output` call, a `bash` call with the same command, or a `read` of the same path. The line needs 100 pruned items and 50 recorded items.
+- `Measured saving` is the cost that the prunes saved, minus the cost of the extra re-use. The line needs 100 pruned items.
+- If the extra re-use is above 15 points, set `prune` to `off`.
+- If the measured saving is above 0, and the extra re-use is 15 points or less, set `prune` to `on`.
+- In all other cases, examine the numbers before you decide.
+
+[docs/measure.md](docs/measure.md#prune-report) gives each line of the report, the formulas, and the JSON keys.
+
+### Prune rules
+
+Set these keys in `<agent dir>/smart-compaction.json`. Then run `/reload`. `/smart-compaction details` shows the value and the source of each rule.
+
+| Rule | Default | Range | Purpose |
+|---|---|---|---|
+| `pruneAfterRequests` | 5 | An integer from 1 to 100. | A tool result can be pruned only when more than this number of answers of the model come after it. |
+| `pruneMinChars` | 2200 | An integer from 200 to 1,000,000. | A tool result can be pruned only when its text has this number of characters or more (about 1,000 tokens at the default). |
+| `pruneIdleMarginSeconds` | 30 | An integer from 0 to 3,600. | An idle gap is a cold point only when it is longer than the cache lifetime plus this number of seconds. |
+
+A rule that is not valid gives one warning (`SC_POLICY_FILE`). Only that rule gets the package value. The prune rules are not part of the policy of `apply`.
+
+### Limits
+
+- The expected effect comes from a simulation only: about 13% less mean context and about 10% less request cost. The simulation used the sessions of one user, with Claude Opus. There is no live measurement yet. Use test mode to measure the effect on your sessions.
+- A summary that pi writes after a prune does not see the pruned output.
+- Subagents (child pi processes) read the same file and variables, so they prune too.
+- With `trigger` set to `off` and `prune` set to `test` or `on`, the package adds a `turn_end` handler. With this handler, pi stops its idle cache warming in a context with a summary, a context note, or an edited entry ([pi issue #10956](https://github.com/earendil-works/pi/issues/10956)). With `trigger` on, the package already has this handler.
+- Do not use another package that prunes tool output with `prune` on. Two pruners change the same requests, and each change writes the cache again. With `prune` set to `test` or `on`, `/smart-compaction` shows the line "Other packages may also prune tool output: …" when another extension has "prune" in the name of a command or a tool.
 
 ## How it works
 
@@ -195,7 +341,7 @@ Limits of these numbers:
 Install it with Rust 1.85 or later:
 
 ```
-cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.1.3 --locked pi-compaction-measure
+cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.2.0 --locked pi-compaction-measure
 ```
 
 Or download a binary for Linux, macOS, or Windows from the [releases](https://github.com/f-tachyonlabs/pi-smart-compaction/releases). Each binary has a SHA-256 checksum file.
@@ -277,10 +423,10 @@ Do not install two packages that register the `compact_context` tool:
 
 ## Upgrade
 
-The install line has a version tag, for example `@v0.1.3`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+The install line has a version tag, for example `@v0.2.0`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.1.3
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
 ```
 
 pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What changes for you" in [CHANGELOG.md](CHANGELOG.md). If you ran `apply` with 0.1.2 or earlier, or if the policy changed and you opted in, run this in pi:
@@ -305,12 +451,14 @@ These files stay in the agent folder. You can delete them:
 - `backups/settings.json.*.smart-compaction` (the backups of `apply` and `reset`).
 - `backups/settings.json.smart-compaction-changes-*.txt` (the change lists).
 
+If you used `prune`, the placeholders stay in your session files after `pi remove`. Without the package, the model cannot get the pruned output back in these sessions. To keep `recall_output`, keep the package installed and set `prune` to `off`. Then the package registers `recall_output` only in sessions with placeholders.
+
 ## Development
 
 ```
 bun install
 bun run test                    # the bun tests
-bun run check                   # the bun tests and the privacy scan
+bun run check                   # the bun tests, the privacy scan, and the prune check
 cd measure && cargo test        # the tests of the measure tool
 scripts/load-check.sh . node_modules/.bin/pi   # load the package in real pi
 ```

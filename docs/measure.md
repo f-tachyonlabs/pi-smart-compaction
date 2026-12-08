@@ -9,7 +9,7 @@ The tool reads local files only. It makes no network request, and it prints no s
 With Rust 1.85 or later:
 
 ```
-cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.1.3 --locked pi-compaction-measure
+cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.2.0 --locked pi-compaction-measure
 ```
 
 Or download the binary for your system from the [releases](https://github.com/f-tachyonlabs/pi-smart-compaction/releases): Linux (x86_64 and aarch64, static), macOS (x86_64 and aarch64), or Windows (x86_64). Each archive has a `.sha256` file.
