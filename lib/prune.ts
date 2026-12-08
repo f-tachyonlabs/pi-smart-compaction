@@ -513,11 +513,12 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 			return undefined;
 		}
 		const drafts: any[] = [];
-		if (!armRecorded) {
+		const recordArm = armRecorded ? undefined : armFor(ctx);
+		if (recordArm) {
 			drafts.push({
 				type: "custom",
 				customType: ARM_TYPE,
-				data: { version, arm: armFor(ctx), mode, trigger, rule: { pruneAfterRequests: rules.pruneAfterRequests, pruneMinChars: rules.pruneMinChars, pruneIdleMarginSeconds: rules.pruneIdleMarginSeconds } },
+				data: { version, arm: recordArm, mode, trigger, rule: { pruneAfterRequests: rules.pruneAfterRequests, pruneMinChars: rules.pruneMinChars, pruneIdleMarginSeconds: rules.pruneIdleMarginSeconds } },
 			});
 		}
 		const selected = pending;
@@ -550,7 +551,11 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 			}
 		}
 		// The state changes only after all the drafts are made: an error above changes nothing.
-		if (!armRecorded) armRecorded = true;
+		if (recordArm) {
+			armRecorded = true;
+			// The status shows the arm of the current window, also when the window had no cold point.
+			counts().arm = recordArm;
+		}
 		if (line) lineDue = line;
 		pending = undefined;
 		return drafts.length > 0 ? { entries: [...entries, ...drafts] } : undefined;
@@ -564,6 +569,7 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		return undefined;
 	});
 	pi.on("session_start", (_event: any, ctx: any) => {
+		// New counts. The arm of the window is not known until a cold point or the arm record.
 		state.prune = { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
 		pending = undefined;
 		lineDue = undefined;
@@ -572,6 +578,8 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 		guarded(ctx, () => readFacts(ctx, false));
 	});
 	pi.on("session_tree", (_event: any, ctx: any) => {
+		// The branch can be in another window. Remove the arm of the earlier window.
+		if (state.prune) state.prune.arm = undefined;
 		pending = undefined;
 		lineDue = undefined;
 		compactionProposed = false;
@@ -581,6 +589,8 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 	pi.on("session_compact", (event: any, ctx: any) => {
 		guarded(ctx, () => {
 			const id = event.compactionEntry.id;
+			// The compaction starts a new window. Remove the arm of the earlier window.
+			if (state.prune) state.prune.arm = undefined;
 			pending = undefined;
 			compactionProposed = false;
 			postCompaction = true;

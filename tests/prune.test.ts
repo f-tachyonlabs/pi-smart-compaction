@@ -705,6 +705,40 @@ describe("runtime", () => {
 		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft("on", "test"), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
 	});
 
+	test("test mode: session_compact clears the arm of the earlier window", async () => {
+		const env = setup({ mode: "test", arm: "off" });
+		await start(env);
+		await request(env);
+		expect(env.state.prune.arm).toBe("off");
+		const compactionId = env.sm.appendCompaction("summary 2", env.sm.getBranch()[0].id, 50_000);
+		const entry = env.sm.getBranch().find((e: any) => e.id === compactionId);
+		await env.pi.emit("session_compact", { type: "session_compact", compactionEntry: entry, fromExtension: false }, env.ctx);
+		expect(env.state.prune.arm).toBeUndefined();
+		expect(env.state.prune.coldPoints).toBe(1);
+	});
+
+	test("test mode: session_tree clears the arm of the earlier window", async () => {
+		const env = setup({ mode: "test", arm: "on" });
+		await start(env);
+		await request(env);
+		expect(env.state.prune.arm).toBe("on");
+		await env.pi.emit("session_tree", { type: "session_tree" }, env.ctx);
+		expect(env.state.prune.arm).toBeUndefined();
+		expect(env.state.prune.coldPoints).toBe(1);
+	});
+
+	test("test mode, a window with no cold point: the arm record at turn_end sets the arm", async () => {
+		const env = setup({ mode: "test", arm: "on", compaction: false });
+		await start(env);
+		expect((await request(env)).result).toBeUndefined();
+		expect(env.state.prune).toMatchObject({ coldPoints: 0 });
+		expect(env.state.prune.arm).toBeUndefined();
+		const drafts = (await turnEnd(env, []))?.entries ?? [];
+		const record = drafts.find((draft: any) => draft.customType === ARM_TYPE);
+		expect(record?.data.arm).toMatch(/^(on|off)$/);
+		expect(env.state.prune.arm).toBe(record.data.arm);
+	});
+
 	test("a cold point with no qualifying item: no change and no prune record", async () => {
 		const env = setup({ rules: { ...DEFAULT_PRUNE_RULES, pruneMinChars: 5000 } });
 		await start(env);
