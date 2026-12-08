@@ -867,3 +867,197 @@ describe("the result line of the threshold path", () => {
 		expect(notes).toHaveLength(count);
 	});
 });
+
+describe("prune", () => {
+	// The handler counts of register() in v0.1.3 (tag v0.1.3), with the deps of setup(): recorded before the prune was wired.
+	const V013_COUNTS: Record<string, number> = {
+		session_start: 5,
+		before_provider_request: 1,
+		session_compact: 2,
+		session_tree: 1,
+		model_select: 2,
+		agent_settled: 1,
+		turn_end: 1,
+		session_before_compact: 1,
+		session_before_tree: 1,
+	};
+	const EFF = { enabled: true, reserveTokens: 400_001, keepRecentTokens: 1_500 };
+	const OPUS_CACHE = { ...OPUS, compat: { supportsMidConvoEffort: true }, cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }, promptCache: { short: 300, long: 3600 } };
+	const SYSTEM = { role: "system", content: "SYSTEM PROMPT", toolsAdded: [{ name: "read" }, { name: "compact_context" }], timestamp: 0 };
+	const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+	const USAGE = { input: 100, output: 2_000, cacheRead: 200_000, cacheWrite: 5_000, totalTokens: 207_100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.1 } };
+	/** The step of the model: a call of compact_context and its result. */
+	const A5 = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-1", name: "compact_context", arguments: { keep: "KEEP-X" } }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		stopReason: "toolUse",
+		usage: ZERO,
+		timestamp: 100,
+	};
+	const R5 = { role: "toolResult", toolCallId: "call-1", toolName: "compact_context", content: [{ type: "text", text: "planned" }], isError: false, timestamp: 101 };
+	const finalAssistant = (sm: any, timestamp: number) =>
+		sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "done" }], api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5", stopReason: "stop", usage: ZERO, timestamp });
+	const resultEntry = (sm: any, toolCallId: string) =>
+		sm.getBranch().findLast((entry: any) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === toolCallId).id;
+
+	/**
+	 * register() with the real loader of prepareCompaction and the real convertToLlm, a session of 7 rounds, and a fake ctx with a
+	 * fake streamSimple (as cachedSetup of tests/trigger.test.ts). With compaction true, the session ends with a compaction entry.
+	 * With note true, it ends with a hidden note of the trigger. request() emits context_with_system, then before_provider_request.
+	 */
+	async function pruneSetup(options: { env?: Record<string, string>; compaction?: boolean; note?: boolean } = {}) {
+		const { importPrepareCompaction } = await import("../lib/pi-internal.ts");
+		const { convertToLlm } = await import(`${PI_DIST}/core/messages.js`);
+		const { SessionManager } = await import(`${PI_DIST}/index.js`);
+		const { addRound, toPayload } = await import("./fakes.ts");
+		const pi = fakePi();
+		const state = register(pi, {
+			compact: async () => ({}),
+			loadPrepareCompaction: () => importPrepareCompaction(PI_PKG),
+			convertToLlm,
+			getSupportedThinkingLevels,
+			SettingsManager: {
+				create: () => ({ getCompactionSettings: () => EFF, getRetrySettings: () => RETRY, getBlockImages: () => false }),
+			},
+			getAgentDir: () => "/x/agent",
+			pkgDir: PKG,
+			entryPath: join(PKG, "extensions/smart-compaction.ts"),
+			env: options.env ?? { PI_SMART_COMPACTION_PRUNE: "on" },
+		});
+		const sm = SessionManager.inMemory("/tmp");
+		for (let i = 1; i <= 7; i++) addRound(sm, i);
+		finalAssistant(sm, 50);
+		if (options.compaction ?? true) sm.appendCompaction("summary", sm.getBranch()[0].id, 50_000);
+		if (options.note) sm.appendCustomMessageEntry("smart-compaction:context", "a note", false);
+		const requests: any[] = [];
+		const streamSimple = (model: any, context: any, opts: any) => {
+			const call: any = { model, context, options: opts };
+			requests.push(call);
+			return {
+				result: async () => {
+					const candidate = toPayload(context.messages);
+					call.payload = (await opts.onPayload?.(candidate, model)) ?? candidate;
+					return { role: "assistant", content: [{ type: "text", text: "## Goal\nCACHED" }], api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5", stopReason: "stop", usage: USAGE, timestamp: 200 };
+				},
+			};
+		};
+		let tokens = 100_000;
+		const ctx: any = {
+			hasUI: false,
+			model: OPUS_CACHE,
+			modelRegistry: { streamSimple },
+			sessionManager: sm,
+			cwd: "/tmp",
+			isProjectTrusted: () => false,
+			signal: new AbortController().signal,
+			getContextUsage: () => ({ tokens, contextWindow: OPUS_CACHE.contextWindow, percent: (tokens * 100) / OPUS_CACHE.contextWindow }),
+		};
+		await pi.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+		/** One agent request: the messages of the session, the result of context_with_system, and the payload from that result. */
+		const request = async () => {
+			const messages = [SYSTEM, ...sm.buildSessionProjection().messages];
+			const result = await pi.emit("context_with_system", { type: "context_with_system", messages }, ctx);
+			const sent = result?.messages ?? messages;
+			await pi.emit("before_provider_request", { type: "before_provider_request", payload: toPayload(convertToLlm(sent)) }, ctx);
+			return { messages, sent };
+		};
+		const turnEnd = (size: number, message: any = {}, toolResults: any[] = []) => {
+			tokens = size;
+			return pi.emit("turn_end", { type: "turn_end", entries: [], message, toolResults, outcome: "completed" }, ctx);
+		};
+		/** The model calls compact_context. pi appends the step to the session, then emits turn_end. */
+		const compactStep = async () => {
+			tokens = 200_000;
+			expect(await pi.tools.compact_context.execute("call-1", { keep: "KEEP-X" }, undefined, undefined, ctx)).toBeDefined();
+			sm.appendMessage(A5);
+			sm.appendMessage(R5);
+			return turnEnd(200_000, A5, [R5]);
+		};
+		return { pi, state, sm, ctx, requests, request, turnEnd, compactStep, stubOf: (id: string) => {
+			const entryId = resultEntry(sm, id);
+			return `[smart-compaction: tool output removed to save context. Tool: read. Path: f${id.slice(1)}. Size: 4,000 characters. To see it again, call recall_output with id "${entryId}".]`;
+		} };
+	}
+	const resultOf = (messages: any[], toolCallId: string) => messages.find((message: any) => message.role === "toolResult" && message.toolCallId === toolCallId);
+
+	test("prune off: the handler counts of v0.1.3, plus one session_start and one session_tree handler, and no recall_output", () => {
+		const { pi } = setup();
+		const counts = Object.fromEntries(Object.entries(pi.handlers).map(([name, list]) => [name, list.length]));
+		expect(counts).toEqual({ ...V013_COUNTS, session_start: V013_COUNTS.session_start + 1, session_tree: V013_COUNTS.session_tree + 1 });
+		expect(pi.tools.recall_output).toBeUndefined();
+	});
+
+	test("prune off: a session with an applied prune gets recall_output at session_start", async () => {
+		const { SessionManager } = await import(`${PI_DIST}/index.js`);
+		const { addRound } = await import("./fakes.ts");
+		const sm = SessionManager.inMemory("/tmp");
+		for (let i = 1; i <= 2; i++) addRound(sm, i);
+		const { pi } = setup();
+		const ctx = { hasUI: false, sessionManager: sm };
+		await pi.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+		expect(pi.tools.recall_output).toBeUndefined();
+		const t1 = resultEntry(sm, "t1");
+		sm.appendCustomEntry("smart-compaction:prune", { version: "0.2.0", applied: true, trigger: "compaction", idleSeconds: null, arm: "on", items: [{ entryId: t1, toolCallId: "t1", tool: "read", chars: 4000 }], charsPerToken: 2.2 });
+		await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		expect(pi.tools.recall_output).toBeDefined();
+	});
+
+	test("order: the cached summary request has the stubs of the cold request", async () => {
+		const p = await pruneSetup();
+		const { messages, sent } = await p.request();
+		// The cold request after the compaction has the stub in the t1 result.
+		expect(resultOf(messages, "t1").content[0].text).toBe("x".repeat(4000));
+		expect(resultOf(sent, "t1").content).toEqual([{ type: "text", text: p.stubOf("t1") }]);
+		const result = await p.compactStep();
+		expect(p.requests).toHaveLength(1);
+		const summaryMessages = p.requests[0].context.messages;
+		expect(resultOf(summaryMessages, "t1").content).toEqual([{ type: "text", text: p.stubOf("t1") }]);
+		expect(result.entries.map((entry: any) => entry.type)).toEqual(["compaction"]);
+		expect(result.entries[0].details.summarySource).toBe("cache");
+	});
+
+	test("order: a compaction plan and a pending prune in one turn_end give only the compaction draft", async () => {
+		const p = await pruneSetup();
+		await p.request();
+		expect(p.state.prune).toMatchObject({ coldPoints: 1 });
+		const result = await p.compactStep();
+		expect(result.entries).toHaveLength(1);
+		expect(result.entries[0].type).toBe("compaction");
+		expect(result.entries.some((entry: any) => entry.type === "context_edit" || entry.type === "custom")).toBe(false);
+	});
+
+	test("order: a note and a pending prune in one turn_end give the note first, then the prune drafts", async () => {
+		// No compaction: the cause is idle. The last touch is the final assistant message (time 50), and the context has a note.
+		const p = await pruneSetup({ compaction: false, note: true });
+		// The first measurement sets the base of the notes. The prune writes its arm record.
+		const first = await p.turnEnd(100_000);
+		expect(first.entries.map((entry: any) => entry.customType)).toEqual(["smart-compaction:prune-arm"]);
+		const { sent } = await p.request();
+		expect(resultOf(sent, "t1").content).toEqual([{ type: "text", text: p.stubOf("t1") }]);
+		const result = await p.turnEnd(260_000);
+		const kinds = result.entries.map((entry: any) => entry.customType ?? entry.type);
+		expect(kinds).toEqual(["smart-compaction:context", "smart-compaction:prune", "context_edit", "context_edit"]);
+		expect(result.entries[1].data).toMatchObject({ applied: true, trigger: "idle", arm: "on" });
+	});
+
+	test("the trigger off and prune on: the prune works and records trigger \"off\"", async () => {
+		const p = await pruneSetup({ env: { PI_SMART_COMPACTION_PRUNE: "on", PI_SMART_COMPACTION_TRIGGER: "off" } });
+		expect(p.pi.tools.compact_context).toBeUndefined();
+		const { sent } = await p.request();
+		expect(resultOf(sent, "t1").content).toEqual([{ type: "text", text: p.stubOf("t1") }]);
+		const result = await p.turnEnd(100_000);
+		const arm = result.entries[0];
+		expect(arm.customType).toBe("smart-compaction:prune-arm");
+		expect(arm.data).toMatchObject({ arm: "on", mode: "on", trigger: "off" });
+		expect(result.entries.map((entry: any) => entry.customType ?? entry.type)).toEqual(["smart-compaction:prune-arm", "smart-compaction:prune", "context_edit", "context_edit"]);
+	});
+
+	test("the entry file passes getPromptCacheTtlMs when pi-ai has it", () => {
+		const text = readFileSync(join(PKG, "extensions/smart-compaction.ts"), "utf8");
+		expect(text).toContain('import * as piAi from "@earendil-works/pi-ai";');
+		expect(text).toContain("getPromptCacheTtlMs: piAi.getPromptCacheTtlMs");
+	});
+});

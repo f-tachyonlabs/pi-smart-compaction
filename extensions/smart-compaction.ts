@@ -3,7 +3,9 @@
 import { realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+// A namespace import: a pi-ai without getPromptCacheTtlMs (older pi) still loads. Then the value is undefined, and
+// lib/prune.ts uses its local copy of the cache lifetime rule.
+import * as piAi from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	SettingsManager,
@@ -24,7 +26,8 @@ export default function (pi: ExtensionAPI) {
 		compact,
 		convertToLlm,
 		estimateTokens,
-		getSupportedThinkingLevels,
+		getSupportedThinkingLevels: piAi.getSupportedThinkingLevels,
+		getPromptCacheTtlMs: piAi.getPromptCacheTtlMs,
 		SettingsManager,
 		getAgentDir,
 		pkgDir: PKG_DIR,

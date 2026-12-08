@@ -18,7 +18,8 @@ if (!PI_AI) throw new Error(`pi-ai not found next to ${PI_PKG}`);
 /**
  * A fake pi API for register(). It keeps a list of handlers for each event, and the commands and tools.
  * emit() calls the handlers of an event in sequence. It gives the last result other than undefined.
- * For before_provider_request, each handler gets the payload that the handler before it returned, as in pi.
+ * Some events chain, as in pi: each handler gets the field of the last result other than undefined. For
+ * before_provider_request, the payload; for context_with_system, the messages; for turn_end, the entries.
  */
 export function fakePi(level = "high") {
 	const handlers: Record<string, Array<(e: any, c: any) => any>> = {};
@@ -46,6 +47,8 @@ export function fakePi(level = "high") {
 				if (value === undefined) continue;
 				result = value;
 				if (name === "before_provider_request") current = { ...current, payload: value };
+				else if (name === "context_with_system" && value.messages !== undefined) current = { ...current, messages: value.messages };
+				else if (name === "turn_end" && value.entries !== undefined) current = { ...current, entries: value.entries };
 			}
 			return result;
 		},
@@ -67,4 +70,39 @@ export async function branchFixture(): Promise<any> {
 	const sm = SessionManager.inMemory("/tmp");
 	for (let i = 1; i <= 4; i++) addRound(sm, i);
 	return sm;
+}
+
+/**
+ * A fake of the payload that pi-ai builds from LLM messages. The leading system message gives system and tools.
+ * Each other message gives one Anthropic message. The marker of pi is on the last block of the last user message.
+ */
+export function toPayload(messages: any[]): Record<string, any> {
+	const head = messages[0]?.role === "system" ? messages[0] : undefined;
+	const rest = head ? messages.slice(1) : messages;
+	const block = (b: any) =>
+		b.type === "toolCall"
+			? { type: "tool_use", id: b.id, name: b.name, input: b.arguments }
+			: b.type === "thinking"
+				? { type: "thinking", thinking: b.thinking, signature: b.thinkingSignature }
+				: { type: "text", text: b.text };
+	const content = (c: any) => (typeof c === "string" ? [{ type: "text", text: c }] : c.map(block));
+	const out = rest.map((m: any) =>
+		m.role === "toolResult"
+			? { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: content(m.content) }] }
+			: m.role === "system"
+				? { role: "system", content: [] }
+				: { role: m.role, content: content(m.content) },
+	);
+	const lastUser = out.findLast((m: any) => m.role === "user");
+	if (lastUser) lastUser.content.at(-1).cache_control = { type: "ephemeral" };
+	return {
+		model: "claude-opus-5-5",
+		max_tokens: 32_000,
+		stream: true,
+		system: [{ type: "text", text: head?.content ?? "", cache_control: { type: "ephemeral" } }],
+		tools: (head?.toolsAdded ?? []).map((t: any) => ({ name: t.name })),
+		thinking: { type: "adaptive" },
+		output_config: { effort: "low" },
+		messages: out,
+	};
 }

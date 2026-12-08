@@ -9,7 +9,7 @@ import { CACHED_SUMMARY_ENV, REASONING_ENV, SUMMARY_ENV, TRIGGER_ENV } from "../
 import { addUsage } from "../lib/cached-summary.ts";
 import { TRIGGER_FALLBACK } from "../lib/texts.ts";
 import { NOTE_TYPE, STATUS_KEY, TOOL_MESSAGE_TYPE, TOOL_NAME, crossedNote, fillText, noteText } from "../lib/trigger.ts";
-import { PI_AI, PI_PKG, addRound, branchFixture, fakePi } from "./fakes.ts";
+import { PI_AI, PI_PKG, addRound, branchFixture, fakePi, toPayload } from "./fakes.ts";
 
 const PKG = join(import.meta.dir, "..");
 /** The marker of each compaction entry that the package writes. The default style is plain. */
@@ -934,41 +934,6 @@ const A5 = {
 	timestamp: 13,
 };
 const R5 = { role: "toolResult", toolCallId: "call-1", toolName: "compact_context", content: [{ type: "text", text: "planned" }], isError: false, timestamp: 14 };
-
-/**
- * A fake of the payload that pi-ai builds from LLM messages. The leading system message gives system and tools.
- * Each other message gives one Anthropic message. The marker of pi is on the last block of the last user message.
- */
-function toPayload(messages: any[]): Record<string, any> {
-	const head = messages[0]?.role === "system" ? messages[0] : undefined;
-	const rest = head ? messages.slice(1) : messages;
-	const block = (b: any) =>
-		b.type === "toolCall"
-			? { type: "tool_use", id: b.id, name: b.name, input: b.arguments }
-			: b.type === "thinking"
-				? { type: "thinking", thinking: b.thinking, signature: b.thinkingSignature }
-				: { type: "text", text: b.text };
-	const content = (c: any) => (typeof c === "string" ? [{ type: "text", text: c }] : c.map(block));
-	const out = rest.map((m: any) =>
-		m.role === "toolResult"
-			? { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: content(m.content) }] }
-			: m.role === "system"
-				? { role: "system", content: [] }
-				: { role: m.role, content: content(m.content) },
-	);
-	const lastUser = out.findLast((m: any) => m.role === "user");
-	if (lastUser) lastUser.content.at(-1).cache_control = { type: "ephemeral" };
-	return {
-		model: "claude-opus-5-5",
-		max_tokens: 32_000,
-		stream: true,
-		system: [{ type: "text", text: head?.content ?? "", cache_control: { type: "ephemeral" } }],
-		tools: (head?.toolsAdded ?? []).map((t: any) => ({ name: t.name })),
-		thinking: { type: "adaptive" },
-		output_config: { effort: "low" },
-		messages: out,
-	};
-}
 
 interface CachedTestOptions extends ToolOptions {
 	/** The reply of the fake streamSimple. It gets the call and the abort controller of ctx.signal. */

@@ -20,6 +20,7 @@ import { jsonEqual } from "./settings-file.ts";
 import { readStateChecked } from "./state.ts";
 import { loadUserConfig, switchReason } from "./switches.ts";
 import { loadTexts, loadTriggerTexts } from "./texts.ts";
+import { type PruneRuntime, registerPruneEarly, registerPruneLate, registerRecallWhenPruned } from "./prune.ts";
 import { registerTrigger } from "./trigger.ts";
 
 export { isVirtualModel };
@@ -181,6 +182,25 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 	/** The estimate of the context size after a compaction, or undefined when the entry file gave no estimateTokens. */
 	const sizeAfter = (preparation: any, summary: string) => (deps.estimateTokens ? estimateAfter(preparation, summary, deps.estimateTokens) : undefined);
 
+	// The prune of old tool output. With the prune switch off, only a check for recall_output in a pruned session.
+	// The prune context_with_system handler must come before the context_with_system handler of the trigger (registerTrigger):
+	// the trigger records the messages for the cached summary, and these messages must have the stubs of the request.
+	let pruneRuntime: PruneRuntime | undefined;
+	if (switches.prune === "off") registerRecallWhenPruned(pi, state);
+	else {
+		pruneRuntime = registerPruneEarly(pi, {
+			mode: switches.prune,
+			rules: state.pruneRules,
+			state,
+			version: marker.version,
+			trigger: switches.trigger,
+			pkgDir: deps.pkgDir,
+			warnOnce,
+			getPromptCacheTtlMs: deps.getPromptCacheTtlMs,
+			env: deps.env ?? process.env,
+		});
+	}
+
 	// The context notes and the compact_context tool. The trigger switch "off" turns them off.
 	if (switches.trigger === "off") {
 		state.tool = "off";
@@ -217,6 +237,11 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 			},
 		});
 	}
+
+	// The prune turn_end handler must come after the turn_end handler of the trigger (registerTrigger): it must see the
+	// compaction draft or the note of the trigger in event.entries. A compaction draft cancels the prune drafts; a note comes
+	// before them. With the trigger off, the prune also needs this handler.
+	if (pruneRuntime) registerPruneLate(pi, pruneRuntime);
 
 	/**
 	 * The result line of the last summary of the threshold path. session_compact shows it only when pi kept this summary:
