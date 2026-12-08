@@ -37,6 +37,8 @@ export interface Deps {
 	SettingsManager: { create(cwd: string, agentDir: string, options?: { projectTrusted?: boolean }): SettingsManagerLike };
 	/** pi estimateTokens() from @earendil-works/pi-coding-agent. Without it, the result line gives no token count after the compaction. */
 	estimateTokens?: (message: any) => number;
+	/** pi getPromptCacheTtlMs() from @earendil-works/pi-ai. Without it, lib/prune.ts uses a local copy of the same rule. */
+	getPromptCacheTtlMs?: (model: any, options: undefined) => number | undefined;
 	getAgentDir: () => string;
 	pkgDir: string;
 	/** The real path of the entry file. The conflict guard compares it with the owner of compact_context. */
