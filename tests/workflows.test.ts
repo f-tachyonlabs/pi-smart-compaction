@@ -38,6 +38,15 @@ describe("ci.yml", () => {
 		expect(ci).toContain(`toolchain: "${version}"`);
 		expect(ci).toContain("rustc --version");
 	});
+
+	test("ci: the load job runs the prune check", () => {
+		const start = ci.indexOf("\n  load:\n");
+		expect(start).toBeGreaterThan(-1);
+		const rest = ci.slice(start + 1);
+		const next = rest.slice(1).search(/\n {2}[a-z-]+:\n/);
+		const load = next === -1 ? rest : rest.slice(0, next + 1);
+		expect(load).toContain("\n      - run: bun scripts/prune-check.ts node_modules/.bin/pi\n");
+	});
 });
 
 /** The text of one job: from "  <name>:" to the next job or the end of the file. */

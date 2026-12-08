@@ -15,7 +15,7 @@
   "scripts": {
     "test": "bun test ./tests",
     "privacy": "bun scripts/privacy-scan.ts",
-    "check": "bun test ./tests && bun scripts/privacy-scan.ts"
+    "check": "bun test ./tests && bun scripts/privacy-scan.ts && bun scripts/prune-check.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

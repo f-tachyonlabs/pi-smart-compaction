@@ -64,6 +64,7 @@ jobs:
         if: matrix.pi == 'latest'
         run: bun add -d @earendil-works/pi-coding-agent@latest
       - run: scripts/load-check.sh . node_modules/.bin/pi
+      - run: bun scripts/prune-check.ts node_modules/.bin/pi
 
   rust:
     name: measure tool (${{ matrix.os }})

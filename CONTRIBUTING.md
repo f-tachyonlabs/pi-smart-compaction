@@ -9,9 +9,10 @@ You need [bun](https://bun.sh), Node.js 22.19 or later, and, for the measure too
 ```
 bun install
 bun run test                    # the bun tests
-bun run check                   # the bun tests and the privacy scan
+bun run check                   # the bun tests, the privacy scan, and the prune check
 cd measure && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 scripts/load-check.sh . node_modules/.bin/pi   # load the package in real pi
+bun scripts/prune-check.ts [pi]   # real pi on a fake Anthropic server: the prune stubs, the entries, and prune off equal to v0.1.3
 ```
 
 The tests use the pi of `node_modules`. To test with another pi, set `PI_PACKAGE_DIR` to its package folder, and `PI_EXPECTED_VERSION` to its version.

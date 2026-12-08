@@ -43,3 +43,8 @@ test("@types/bun has an exact version", () => {
 	const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
 	expect(pkg.devDependencies["@types/bun"]).toMatch(/^\d+\.\d+\.\d+$/);
 });
+
+test("the check script runs the prune check", () => {
+	const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+	expect(pkg.scripts.check).toContain("bun scripts/prune-check.ts");
+});
