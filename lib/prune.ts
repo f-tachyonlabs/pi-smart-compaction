@@ -460,9 +460,13 @@ export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime
 	/** The messages with the stubs of an applied pending selection. The other fields and index 0 stay. */
 	const withStubs = (messages: any[], selected: Pending) => {
 		const stubs = new Map(selected.items.map((item) => [item.toolCallId, item.stub]));
+		// A later request can hold a new result with the same toolCallId. Stub only an id that occurs one time.
+		const count = new Map<string, number>();
+		for (const message of messages)
+			if (message?.role === "toolResult") count.set(message.toolCallId, (count.get(message.toolCallId) ?? 0) + 1);
 		return {
 			messages: messages.map((message, i) =>
-				i > 0 && message?.role === "toolResult" && stubs.has(message.toolCallId)
+				i > 0 && message?.role === "toolResult" && stubs.has(message.toolCallId) && count.get(message.toolCallId) === 1
 					? { ...message, content: [{ type: "text", text: stubs.get(message.toolCallId) }] }
 					: message,
 			),

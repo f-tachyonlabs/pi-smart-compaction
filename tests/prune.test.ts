@@ -573,6 +573,18 @@ describe("runtime", () => {
 		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft(), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
 	});
 
+	test("a pending stub applies only to a toolCallId that is unique in the request", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		expect(await turnEnd(env, [], "aborted")).toBeUndefined();
+		// A provider that reuses ids gives a new result with the id t1.
+		addCalls(env.sm, [{ id: "t1", name: "read", arguments: { path: "f9" } }], [{ id: "t1", name: "read", content: text(4000) }], T + 3000);
+		const { input, result } = await request(env);
+		expect(input.filter((message: any) => message.role === "toolResult" && message.toolCallId === "t1").length).toBe(2);
+		expect(result?.messages ?? input).toEqual(input);
+	});
+
 	test("a turn_end with a compaction draft: no prune drafts and no arm record", async () => {
 		const env = setup();
 		await start(env);
