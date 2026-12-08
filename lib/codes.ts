@@ -74,6 +74,10 @@ export const CODES = {
 	},
 	SC_TOOL_NOTHING: { meaning: "compact_context: there is nothing to compact.", fix: "No action needed. The model continues the task." },
 	SC_TOOL_FAILED: { meaning: "compact_context failed. The context did not change.", fix: "No action needed. pi still compacts at its threshold." },
+	SC_RECALL_UNKNOWN: {
+		meaning: "recall_output: no pruned output has this id on this branch.",
+		fix: "Use the id from a placeholder, or run the tool call again.",
+	},
 } as const satisfies Record<string, { meaning: string; fix: string }>;
 
 export type ScCode = keyof typeof CODES;

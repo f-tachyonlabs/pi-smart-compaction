@@ -250,6 +250,7 @@ Each warning and each stop of the package ends with a code. The last line gives 
 | SC_TOOL_NO_THRESHOLD | compact_context: pi cannot measure the context, or automatic compaction is off. | Use a model with a known window, and keep automatic compaction on. |
 | SC_TOOL_NOTHING | compact_context: there is nothing to compact. | No action needed. The model continues the task. |
 | SC_TOOL_FAILED | compact_context failed. The context did not change. | No action needed. pi still compacts at its threshold. |
+| SC_RECALL_UNKNOWN | recall_output: no pruned output has this id on this branch. | Use the id from a placeholder, or run the tool call again. |
 
 ## Compatibility
 

@@ -1,9 +1,11 @@
-// The prune of old tool output at cold-cache points: the pure part.
-// This part selects the tool results, makes the stub text, gives the arm of a window, and reads the facts of a branch.
-// It does not change a session and does not register handlers.
+// The prune of old tool output at cold-cache points.
+// The pure part selects the tool results, makes the stub text, gives the arm of a window, and reads the facts of a branch.
+// The pure part does not change a session and does not register handlers.
+// It also holds the recall_output tool, which gives the original output of a stub again.
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PruneRules } from "./policy.ts";
+import type { ExtensionState } from "./shared.ts";
 
 /** The customType of the prune record. */
 export const PRUNE_TYPE = "smart-compaction:prune";
@@ -255,4 +257,82 @@ export function pruneLine(items: number, chars: number, trigger: "compaction" | 
 	const outputs = items === 1 ? "output" : "outputs";
 	const when = trigger === "compaction" ? "after compaction" : `after ${fmt(Math.round((idleSeconds ?? 0) / 60))} min idle`;
 	return `smart-compaction: pruned ${fmt(items)} old tool ${outputs}, ${fmt(chars)} characters (~${fmt(Math.round(chars / CHARS_PER_TOKEN))} tokens), at a cold cache (${when}).`;
+}
+
+/** The error text of recall_output for an id that it does not accept. The text holds only the id, not the text of an entry. */
+export function recallUnknownText(id: string): string {
+	return `No pruned output has the id "${id}" on this branch. Use the id from a placeholder, or run the tool call again. (SC_RECALL_UNKNOWN)`;
+}
+
+/** The text blocks of a message content. A string becomes one text block. Other blocks (for example images) are left out. */
+function textBlocks(content: unknown): Array<{ type: "text"; text: string }> {
+	if (typeof content === "string") return [{ type: "text", text: content }];
+	if (!Array.isArray(content)) return [];
+	return content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => ({ type: "text" as const, text: block.text }));
+}
+
+/**
+ * The recall_output tool. It gives the original text blocks of a tool result that the package replaced with a stub.
+ * It accepts an id only if the id is a toolResult message entry on the active branch, and one of these is true:
+ * a prune record on the branch with applied not false lists it; pendingIds() has it (a selection that has no record
+ * yet); or a context edit on the branch replaces it with a stub of this package. Else execute throws recallUnknownText.
+ * The tool has no promptSnippet and no promptGuidelines, so the system prompt does not change.
+ */
+export function recallTool(options: { state: ExtensionState; pendingIds: () => ReadonlySet<string> }) {
+	const { state, pendingIds } = options;
+	return {
+		name: RECALL_TOOL,
+		label: "Recall output",
+		description:
+			"Return the full output of an old tool call that smart-compaction replaced with a placeholder. Use the id from the placeholder. Call this tool only when you need that output again.",
+		parameters: {
+			type: "object",
+			properties: { id: { type: "string", description: "The id from the placeholder." } },
+			required: ["id"],
+		},
+		async execute(_toolCallId: string, params: any, _signal: unknown, _onUpdate: unknown, ctx: any) {
+			const id = typeof params?.id === "string" ? params.id : String(params?.id);
+			// One walk of the active branch: the entry with the id, the items of the applied records, and the stub edit targets.
+			let target: any;
+			const recorded = new Set<string>();
+			const stubbed = new Set<string>();
+			for (const entry of ctx.sessionManager.getBranch() as any[]) {
+				if (entry?.id === id) target = entry;
+				if (entry?.type === "custom" && entry.customType === PRUNE_TYPE && entry.data?.applied !== false && Array.isArray(entry.data?.items)) {
+					for (const item of entry.data.items) if (typeof item?.entryId === "string") recorded.add(item.entryId);
+				} else if (entry?.type === "context_edit" && typeof entry.targetId === "string" && isOwnStub(entry.replacement?.content)) {
+					stubbed.add(entry.targetId);
+				}
+			}
+			const accepted = recorded.has(id) || stubbed.has(id) || pendingIds().has(id);
+			if (target?.type !== "message" || target.message?.role !== "toolResult" || !accepted) throw new Error(recallUnknownText(id));
+			const content = textBlocks(target.message.content);
+			state.prune ??= { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
+			state.prune.recalls++;
+			return { content, details: {} };
+		},
+	};
+}
+
+/**
+ * For the prune switch off: register recall_output when the active branch holds an applied prune record, so that the
+ * stubs of an earlier session still work. The check runs at session_start and at session_tree. The tool is registered
+ * one time for each process. The handlers never throw: on an error they do nothing.
+ */
+export function registerRecallWhenPruned(pi: any, state: ExtensionState): void {
+	let registered = false;
+	const check = (_event: unknown, ctx: any) => {
+		if (registered) return;
+		try {
+			const sm = ctx?.sessionManager;
+			if (!branchFacts(sm.getBranch(), sm.getSessionId()).applied) return;
+			state.prune ??= { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
+			pi.registerTool(recallTool({ state, pendingIds: () => new Set<string>() }));
+			registered = true;
+		} catch {
+			// No tool. The next session_start or session_tree checks again.
+		}
+	};
+	pi.on("session_start", check);
+	pi.on("session_tree", check);
 }

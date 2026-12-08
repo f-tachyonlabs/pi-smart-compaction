@@ -16,12 +16,15 @@ import {
 	isOwnStub,
 	packageFrames,
 	pruneLine,
+	recallTool,
+	recallUnknownText,
+	registerRecallWhenPruned,
 	selectItems,
 	stubText,
 	textChars,
 } from "../lib/prune.ts";
 import { DEFAULT_PRUNE_RULES } from "../lib/policy.ts";
-import { PI_PKG, addRound } from "./fakes.ts";
+import { PI_PKG, addRound, fakePi } from "./fakes.ts";
 
 const SYSTEM = { role: "system", content: "SYSTEM PROMPT", timestamp: 0 };
 const { SessionManager } = await import(pathToFileURL(join(PI_PKG, "dist/index.js")).href);
@@ -277,5 +280,146 @@ describe("pure", () => {
 		expect(pruneLine(1, 2_200, "idle", 754)).toBe(
 			"smart-compaction: pruned 1 old tool output, 2,200 characters (~1,000 tokens), at a cold cache (after 13 min idle).",
 		);
+	});
+});
+
+describe("recall_output", () => {
+	const newState = (): any => ({ switches: {}, switchSources: {}, policy: {}, pruneRules: DEFAULT_PRUNE_RULES, pruneRuleSources: {} });
+	const ctxOf = (sm: any) => ({ sessionManager: sm });
+	/** A session with 7 rounds. Each tool result has 4,000 characters. */
+	const sevenRounds = () => {
+		const sm = newSession();
+		for (let i = 1; i <= 7; i++) addRound(sm, i);
+		return sm;
+	};
+	const record = (sm: any, entryId: string, applied = true) =>
+		sm.appendCustomEntry(PRUNE_TYPE, { version: "0.2.0", applied, trigger: "compaction", idleSeconds: null, arm: "on", items: [{ entryId, toolCallId: "t1", tool: "read", chars: 4000 }], charsPerToken: 2.2 });
+	const stubEdit = (sm: any, entryId: string) => sm.appendContextEdit(entryId, { content: stubText("read", "Path: f1.", 4000, entryId) });
+	const original = (sm: any, entryId: string) => sm.getBranch().find((entry: any) => entry.id === entryId).message.content;
+	const run = (tool: any, sm: any, id: string) => tool.execute("call-1", { id }, undefined, undefined, ctxOf(sm));
+
+	test("recall_output: the tool definition", () => {
+		const tool = recallTool({ state: newState(), pendingIds: () => new Set() });
+		expect(tool.name).toBe(RECALL_TOOL);
+		expect(tool.label).toBe("Recall output");
+		expect(tool.description).toBe(
+			"Return the full output of an old tool call that smart-compaction replaced with a placeholder. Use the id from the placeholder. Call this tool only when you need that output again.",
+		);
+		expect(tool.parameters).toMatchObject({ type: "object", properties: { id: { type: "string" } }, required: ["id"] });
+		expect("promptSnippet" in tool).toBe(false);
+		expect("promptGuidelines" in tool).toBe(false);
+		expect(recallUnknownText("abc")).toBe(
+			'No pruned output has the id "abc" on this branch. Use the id from a placeholder, or run the tool call again. (SC_RECALL_UNKNOWN)',
+		);
+	});
+
+	test("recall_output: an id in an applied prune record gives the original text blocks", async () => {
+		const sm = sevenRounds();
+		const t1 = resultEntry(sm, "t1");
+		record(sm, t1);
+		stubEdit(sm, t1);
+		const state = newState();
+		const result = await run(recallTool({ state, pendingIds: () => new Set() }), sm, t1);
+		expect(result).toEqual({ content: original(sm, t1), details: {} });
+		expect(result.content[0].text.length).toBe(4000);
+		expect(isOwnStub(result.content)).toBe(false);
+		expect(state.prune).toEqual({ coldPoints: 0, items: 0, chars: 0, recalls: 1 });
+	});
+
+	test("recall_output: a pending id works before the record is written", async () => {
+		const sm = sevenRounds();
+		const t1 = resultEntry(sm, "t1");
+		const result = await run(recallTool({ state: newState(), pendingIds: () => new Set([t1]) }), sm, t1);
+		expect(result.content).toEqual(original(sm, t1));
+	});
+
+	test("recall_output: a stub edit without a record still works", async () => {
+		const sm = sevenRounds();
+		const t1 = resultEntry(sm, "t1");
+		stubEdit(sm, t1);
+		const result = await run(recallTool({ state: newState(), pendingIds: () => new Set() }), sm, t1);
+		expect(result.content).toEqual(original(sm, t1));
+	});
+
+	test("recall_output: string content gives one text block, image blocks are left out", async () => {
+		const sm = newSession();
+		addCalls(sm, [{ id: "s", name: "bash" }, { id: "i", name: "read" }], [
+			{ id: "s", name: "bash", content: "plain output" },
+			{ id: "i", name: "read", content: [{ type: "text", text: "a" }, { type: "image", data: "AAAA", mimeType: "image/png" }, { type: "text", text: "b" }] },
+		]);
+		const ids = new Set([resultEntry(sm, "s"), resultEntry(sm, "i")]);
+		const tool = recallTool({ state: newState(), pendingIds: () => ids });
+		expect((await run(tool, sm, resultEntry(sm, "s"))).content).toEqual([{ type: "text", text: "plain output" }]);
+		expect((await run(tool, sm, resultEntry(sm, "i"))).content).toEqual([{ type: "text", text: "a" }, { type: "text", text: "b" }]);
+	});
+
+	test("recall_output: an id that was not pruned is unknown", async () => {
+		const sm = sevenRounds();
+		const state = newState();
+		const tool = recallTool({ state, pendingIds: () => new Set() });
+		const t2 = resultEntry(sm, "t2");
+		await expect(run(tool, sm, t2)).rejects.toThrow(recallUnknownText(t2));
+		const t1 = resultEntry(sm, "t1");
+		record(sm, t1, false);
+		await expect(run(tool, sm, t1)).rejects.toThrow(recallUnknownText(t1));
+		await expect(run(tool, sm, "no-such-id")).rejects.toThrow(recallUnknownText("no-such-id"));
+		expect(state.prune?.recalls ?? 0).toBe(0);
+	});
+
+	test("recall_output: an id off the branch or of another entry type is unknown", async () => {
+		const sm = sevenRounds();
+		const t1 = resultEntry(sm, "t1");
+		record(sm, t1);
+		stubEdit(sm, t1);
+		const tool = recallTool({ state: newState(), pendingIds: () => new Set([t1]) });
+		// The entry before t1 is the assistant message of round 1. A new round after it makes a new branch without t1.
+		const before = sm.getBranch().find((entry: any) => entry.id === t1).parentId;
+		sm.branch(before);
+		addRound(sm, 8);
+		let message = "";
+		await run(tool, sm, t1).catch((err: Error) => (message = err.message));
+		expect(message).toBe(recallUnknownText(t1));
+		expect(message).not.toContain("xxxx");
+
+		const user = sm.getBranch().findLast((entry: any) => entry.type === "message" && entry.message.role === "user").id;
+		const userTool = recallTool({ state: newState(), pendingIds: () => new Set([user]) });
+		message = "";
+		await run(userTool, sm, user).catch((err: Error) => (message = err.message));
+		expect(message).toBe(recallUnknownText(user));
+		expect(message).not.toContain("xxxx");
+	});
+
+	test("registerRecallWhenPruned: the tool comes at session_start or session_tree only in a pruned session, one time", async () => {
+		const pi = fakePi();
+		let calls = 0;
+		const register = pi.registerTool.bind(pi);
+		pi.registerTool = (def: any) => {
+			calls++;
+			register(def);
+		};
+		registerRecallWhenPruned(pi, newState());
+		expect(Object.keys(pi.handlers).sort()).toEqual(["session_start", "session_tree"]);
+		const plain = sevenRounds();
+		await pi.emit("session_start", { reason: "startup" }, ctxOf(plain));
+		expect(pi.tools[RECALL_TOOL]).toBeUndefined();
+
+		const pruned = sevenRounds();
+		const t1 = resultEntry(pruned, "t1");
+		record(pruned, t1);
+		stubEdit(pruned, t1);
+		await pi.emit("session_tree", {}, ctxOf(pruned));
+		expect(pi.tools[RECALL_TOOL]).toBeDefined();
+		await pi.emit("session_tree", {}, ctxOf(pruned));
+		await pi.emit("session_start", { reason: "resume" }, ctxOf(pruned));
+		expect(calls).toBe(1);
+		// The tool of a session with prune off has no pending ids: the stub edit and the record still work.
+		expect((await run(pi.tools[RECALL_TOOL], pruned, t1)).content).toEqual(original(pruned, t1));
+
+		// A bad context does not throw.
+		const other = fakePi();
+		registerRecallWhenPruned(other, newState());
+		await other.emit("session_start", {}, {});
+		await other.emit("session_tree", {}, { sessionManager: { getBranch: () => { throw new Error("x"); } } });
+		expect(other.tools[RECALL_TOOL]).toBeUndefined();
 	});
 });
