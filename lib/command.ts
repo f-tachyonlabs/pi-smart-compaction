@@ -539,7 +539,7 @@ const otherPackagesLines = (state: ExtensionState) =>
 
 /** The line of the switches, each with its source. */
 function switchesLine(state: ExtensionState): string {
-	const names: SwitchName[] = ["summary", "style", "trigger", "reasoning", "cachedSummary"];
+	const names: SwitchName[] = ["summary", "style", "trigger", "reasoning", "cachedSummary", "prune"];
 	return `Switches: ${names.map((name) => `${name}: ${state.switches[name]} (${state.switchSources[name]})`).join(", ")}.`;
 }
 

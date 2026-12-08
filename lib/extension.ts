@@ -39,7 +39,7 @@ function packageVersion(pkgDir: string): string {
 /** Register the handlers and the /smart-compaction command (lib/command.ts). */
 export function register(realPi: any, deps: Deps): ExtensionState {
 	const loaded = loadPolicy(deps.pkgDir);
-	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy);
+	const user = loadUserConfig(deps.getAgentDir(), deps.env ?? process.env, loaded.policy, loaded.pruneRules);
 	const { switches, sources, policy } = user;
 	const texts = loadTexts(deps.pkgDir, switches.style);
 	const summaryOff = switches.summary === "off";
@@ -48,7 +48,14 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 	const reasoningKeep = switches.reasoning === "keep";
 	const reason = (name: Parameters<typeof switchReason>[2]) => switchReason(switches, sources, name);
 	const loadErrors = [...texts.errors, ...(loaded.error ? [loaded.error] : []), ...user.warnings];
-	const state: ExtensionState = { switches, switchSources: sources, policy, reasoning: newReasoningCounts() };
+	const state: ExtensionState = {
+		switches,
+		switchSources: sources,
+		policy,
+		pruneRules: user.pruneRules,
+		pruneRuleSources: user.pruneRuleSources,
+		reasoning: newReasoningCounts(),
+	};
 	const warnedModels = new Set<string>();
 	let errorsShown = false;
 	/** The opt-in state of this session: read at the first model check. "none" means no state file. */

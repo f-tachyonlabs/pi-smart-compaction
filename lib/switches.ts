@@ -1,12 +1,21 @@
 // The switches of the package. Each switch has an environment variable and a key in the optional user file
-// <agentDir>/smart-compaction.json. The user file can also set policy keys. The order of precedence is env > file > default.
+// <agentDir>/smart-compaction.json. The user file can also set policy keys and prune rules. The order of precedence is env > file > default.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODES, scText } from "./codes.ts";
-import { PARTIAL_APPLIES, POLICY_KEYS, type Policy, parsePolicy } from "./policy.ts";
-import { CACHED_SUMMARY_ENV, REASONING_ENV, SUMMARY_ENV, TRIGGER_ENV } from "./shared.ts";
+import {
+	DEFAULT_PRUNE_RULES,
+	PARTIAL_APPLIES,
+	POLICY_KEYS,
+	PRUNE_RULE_KEYS,
+	type Policy,
+	type PruneRules,
+	parsePolicy,
+	parsePruneRules,
+} from "./policy.ts";
+import { CACHED_SUMMARY_ENV, PRUNE_ENV, REASONING_ENV, SUMMARY_ENV, TRIGGER_ENV } from "./shared.ts";
 
-export type SwitchName = "summary" | "style" | "trigger" | "reasoning" | "cachedSummary";
+export type SwitchName = "summary" | "style" | "trigger" | "reasoning" | "cachedSummary" | "prune";
 
 export interface Switches {
 	/** "off": no summary instructions and no cached summary. pi writes its default summaries. */
@@ -19,11 +28,13 @@ export interface Switches {
 	reasoning: "remove" | "keep";
 	/** "off": compact_context uses only the pi summary. */
 	cachedSummary: "on" | "off";
+	/** "off": no prune of old tool output. "test" and "on" prune old tool output at cold-cache points (lib/prune.ts). */
+	prune: "off" | "test" | "on";
 }
 
 export type SwitchSource = "env" | "file" | "default";
 
-export const DEFAULT_SWITCHES: Switches = Object.freeze({ summary: "on", style: "plain", trigger: "on", reasoning: "remove", cachedSummary: "on" });
+export const DEFAULT_SWITCHES: Switches = Object.freeze({ summary: "on", style: "plain", trigger: "on", reasoning: "remove", cachedSummary: "on", prune: "off" });
 
 /** The environment variable of each switch. Subagents inherit the variables. */
 export const SWITCH_ENV: Record<SwitchName, string> = Object.freeze({
@@ -32,6 +43,7 @@ export const SWITCH_ENV: Record<SwitchName, string> = Object.freeze({
 	trigger: TRIGGER_ENV,
 	reasoning: REASONING_ENV,
 	cachedSummary: CACHED_SUMMARY_ENV,
+	prune: PRUNE_ENV,
 });
 
 /** The name of the user file in the agent directory. */
@@ -44,6 +56,7 @@ const VALUES: Record<SwitchName, readonly string[]> = {
 	trigger: ["on", "off"],
 	reasoning: ["remove", "keep"],
 	cachedSummary: ["on", "off"],
+	prune: ["off", "test", "on"],
 };
 
 const SWITCH_NAMES = Object.keys(VALUES) as SwitchName[];
@@ -53,6 +66,10 @@ export interface UserConfig {
 	sources: Record<SwitchName, SwitchSource>;
 	/** The package policy with the policy keys of the user file over it. */
 	policy: Policy;
+	/** The package prune rules with the prune rules of the user file over them. */
+	pruneRules: PruneRules;
+	/** The source of each prune rule: the package (config.json or the built-in value) or the user file. */
+	pruneRuleSources: Record<keyof PruneRules, "package" | "file">;
 	/** The warnings for the user. Each warning has a code. */
 	warnings: string[];
 }
@@ -61,10 +78,16 @@ export interface UserConfig {
 const normalize = (value: unknown): string | undefined => (typeof value === "string" ? value.trim().toLowerCase() : undefined);
 
 /**
- * Read the switches from env and from <agentDir>/smart-compaction.json, and put the policy keys of the file over packagePolicy.
+ * Read the switches from env and from <agentDir>/smart-compaction.json. Put the policy keys of the file over packagePolicy,
+ * and the prune rules of the file over packagePruneRules.
  * A missing file is not an error. Each problem gives one warning, and the next source applies. The function does not throw.
  */
-export function loadUserConfig(agentDir: string, env: Record<string, string | undefined>, packagePolicy: Policy): UserConfig {
+export function loadUserConfig(
+	agentDir: string,
+	env: Record<string, string | undefined>,
+	packagePolicy: Policy,
+	packagePruneRules: PruneRules = DEFAULT_PRUNE_RULES,
+): UserConfig {
 	const file = join(agentDir, USER_FILE);
 	const warnings: string[] = [];
 	const fileWarning = (what: string) => warnings.push(scText("SC_POLICY_FILE", `${file}: ${what}`, CODES.SC_POLICY_FILE.fix.replace("{file}", file)));
@@ -82,8 +105,9 @@ export function loadUserConfig(agentDir: string, env: Record<string, string | un
 		}
 	}
 
+	const known = new Set<string>([...SWITCH_NAMES, ...POLICY_KEYS, ...PRUNE_RULE_KEYS]);
 	const unknown = Object.keys(given)
-		.filter((key) => !(SWITCH_NAMES as string[]).includes(key) && !(POLICY_KEYS as string[]).includes(key))
+		.filter((key) => !known.has(key))
 		.sort();
 	if (unknown.length > 0) {
 		const names = unknown.map((key) => `"${key}"`).join(", ");
@@ -97,6 +121,13 @@ export function loadUserConfig(agentDir: string, env: Record<string, string | un
 		if (parsed.error === undefined || parsed.partial) policy = parsed.policy;
 		if (parsed.error !== undefined) fileWarning(`${parsed.error} ${parsed.partial ? PARTIAL_APPLIES : "The package ignores the policy keys of this file."}`);
 	}
+
+	// A bad prune rule keeps the package value. The other keys of the file apply.
+	const prune = parsePruneRules(given, packagePruneRules);
+	if (prune.errors.length > 0) fileWarning(`${prune.errors.join(" ")} ${PARTIAL_APPLIES}`);
+	const pruneRuleSources = {} as Record<keyof PruneRules, "package" | "file">;
+	// A valid key of the file gives its value to the rule. A bad key gives an error and keeps the package value.
+	for (const key of PRUNE_RULE_KEYS) pruneRuleSources[key] = given[key] !== undefined && prune.rules[key] === given[key] ? "file" : "package";
 
 	const switches: Record<string, string> = { ...DEFAULT_SWITCHES };
 	const sources = {} as Record<SwitchName, SwitchSource>;
@@ -123,7 +154,7 @@ export function loadUserConfig(agentDir: string, env: Record<string, string | un
 			valueWarning(`${variable} has the unknown value ${JSON.stringify(raw)}. The package ignores it.`, name);
 		}
 	}
-	return { switches: switches as unknown as Switches, sources, policy, warnings };
+	return { switches: switches as unknown as Switches, sources, policy, pruneRules: prune.rules, pruneRuleSources, warnings };
 }
 
 /** The reason text of a switch value for the status lines: the variable, the file key, or "default". */

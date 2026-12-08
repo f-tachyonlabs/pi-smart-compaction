@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { USAGE, cachedSummaryStatusLine, reasoningStatusLine, runDetails, runStatus, triggerStatusLines } from "../lib/command.ts";
 import { register } from "../lib/extension.ts";
-import { DEFAULT_POLICY, type ModelInfo, buildCompactionBlock, resolveValue } from "../lib/policy.ts";
+import { DEFAULT_POLICY, DEFAULT_PRUNE_RULES, type ModelInfo, buildCompactionBlock, resolveValue } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import type { ExtensionState } from "../lib/shared.ts";
 import * as stateModule from "../lib/state.ts";
@@ -93,8 +93,10 @@ function deps(dir: string, printed: string[] = []) {
 /** A state with each part on, as register() gives it after a successful load. */
 const onState = (over: Partial<ExtensionState> = {}): ExtensionState => ({
 	switches: { ...DEFAULT_SWITCHES },
-	switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default" },
+	switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default", prune: "default" },
 	policy: DEFAULT_POLICY,
+	pruneRules: DEFAULT_PRUNE_RULES,
+	pruneRuleSources: { pruneAfterRequests: "package", pruneMinChars: "package", pruneIdleMarginSeconds: "package" },
 	tool: "on",
 	reasoning: newReasoningCounts(),
 	cachedSummary: { mode: "on", cache: 0, fallback: 0 },
@@ -355,7 +357,7 @@ describe("short status and details", () => {
 		const state = onState({ otherPackages: ["npm:x"] });
 		const fromFile = { ...state, switches: { ...state.switches, style: "ste" }, switchSources: { ...state.switchSources, style: "file" } } as ExtensionState;
 		const lines = runDetails(context(dir).ctx, deps(dir), fromFile);
-		expect(lines).toContain("Switches: summary: on (default), style: ste (file), trigger: on (default), reasoning: remove (default), cachedSummary: on (default).");
+		expect(lines).toContain("Switches: summary: on (default), style: ste (file), trigger: on (default), reasoning: remove (default), cachedSummary: on (default), prune: off (default).");
 		expect(lines).toContain("Opt-in: no. Run /smart-compaction apply to opt in.");
 		expect(lines).toContain("Other packages may also change compaction: npm:x.");
 		writeState(dir, OPT_IN);

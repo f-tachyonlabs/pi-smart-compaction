@@ -21,3 +21,12 @@
 - **Why:** bun runs TypeScript without a type check. A wrong type in a rarely used path shows only at run time.
 - **Cons:** pi's types change between versions; the check can fail on a new pi without a real defect.
 - **Context:** 0.1.3 pins `@types/bun` to an exact version, which a type check needs.
+
+## Idle prunes in the first window after the pi warming fix
+
+- **What:** Let the idle rule prune also in a window without a summary or a custom message.
+- **Why:** pi's idle cache warming stops after a `context_edit` (pi issue #10956). Thus v0.2.0 prunes idle gaps only where the warming already stopped.
+- **Pros:** More saving in the first window of each session.
+- **Cons:** None after the fix. Before the fix, more cold writes.
+- **Context:** The design rule "6.2 item 2". pi `sdk.js` `cacheContextIsCurrent` compares message objects by identity.
+- **Depends on:** A pi release whose fix also covers edited `toolResult` entries.

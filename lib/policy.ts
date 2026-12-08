@@ -93,23 +93,75 @@ const PERCENT_KEYS = ["ceilingPercent", "maxPercent"] as const;
 /** The lowest accepted ceilingPercent and maxPercent. A lower value compacts at a very small context. */
 const MIN_PERCENT = 10;
 
-/** Read <pkgDir>/config.json. A missing file gives the defaults. A bad file gives the defaults and an error. */
-export function loadPolicy(pkgDir: string): { policy: Policy; error?: string } {
+/**
+ * The rules that select old tool output for a prune. They are not part of the policy: a change of a rule does not change
+ * the settings that apply writes, and gives no SC_POLICY_CHANGED warning.
+ */
+export interface PruneRules {
+	/** A tool result can get a prune only after this number of later requests. */
+	pruneAfterRequests: number;
+	/** A tool result can get a prune only if it has at least this number of characters. */
+	pruneMinChars: number;
+	/** An idle gap counts as a cold point only if it is longer than the cache lifetime plus this number of seconds. */
+	pruneIdleMarginSeconds: number;
+}
+
+export const DEFAULT_PRUNE_RULES: PruneRules = Object.freeze({ pruneAfterRequests: 5, pruneMinChars: 2_200, pruneIdleMarginSeconds: 30 });
+
+/** The names of the prune rules. */
+export const PRUNE_RULE_KEYS = Object.keys(DEFAULT_PRUNE_RULES) as ReadonlyArray<keyof PruneRules>;
+
+/** The range of each prune rule. Each value must be an integer in its range. */
+const PRUNE_RULE_RANGES: Record<keyof PruneRules, readonly [number, number]> = {
+	pruneAfterRequests: [1, 100],
+	pruneMinChars: [200, 1_000_000],
+	pruneIdleMarginSeconds: [0, 3_600],
+};
+
+/**
+ * Put the prune rules of raw over base. The function checks each key alone: a bad key keeps the base value and gives
+ * one error that names the key. The other keys apply. Other keys of raw have no effect.
+ */
+export function parsePruneRules(raw: Record<string, unknown>, base: PruneRules): { rules: PruneRules; errors: string[] } {
+	const rules: PruneRules = { ...base };
+	const errors: string[] = [];
+	for (const key of PRUNE_RULE_KEYS) {
+		const value = raw[key];
+		if (value === undefined) continue;
+		const [low, high] = PRUNE_RULE_RANGES[key];
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < low || value > high) {
+			errors.push(`"${key}" must be an integer from ${low.toLocaleString("en-US")} to ${high.toLocaleString("en-US")}.`);
+			continue;
+		}
+		rules[key] = value;
+	}
+	return { rules, errors };
+}
+
+/**
+ * Read <pkgDir>/config.json: the policy and the prune rules. A missing file gives the defaults. A bad file gives the
+ * defaults and an error. A bad prune rule keeps only that rule at its default.
+ */
+export function loadPolicy(pkgDir: string): { policy: Policy; pruneRules: PruneRules; error?: string } {
 	const file = join(pkgDir, "config.json");
-	const fail = (reason: string, policy: Policy = { ...DEFAULT_POLICY }, applies = "The built-in policy applies.") => ({
-		policy,
-		error: scText("SC_POLICY_FILE", `${file}: ${reason} ${applies}`, CODES.SC_POLICY_FILE.fix.replace("{file}", file)),
-	});
-	if (!existsSync(file)) return { policy: { ...DEFAULT_POLICY } };
+	const error = (reason: string, applies: string) =>
+		scText("SC_POLICY_FILE", `${file}: ${reason} ${applies}`, CODES.SC_POLICY_FILE.fix.replace("{file}", file));
+	const builtIn = "The built-in policy applies.";
+	if (!existsSync(file)) return { policy: { ...DEFAULT_POLICY }, pruneRules: { ...DEFAULT_PRUNE_RULES } };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(readFileSync(file, "utf8"));
 	} catch (err) {
-		return fail(`the file does not parse (${(err as Error).message}).`);
+		return { policy: { ...DEFAULT_POLICY }, pruneRules: { ...DEFAULT_PRUNE_RULES }, error: error(`the file does not parse (${(err as Error).message}).`, builtIn) };
 	}
 	const parsed = parsePolicy(raw, DEFAULT_POLICY);
-	if (parsed.error === undefined) return { policy: parsed.policy };
-	return parsed.partial ? fail(parsed.error, parsed.policy, PARTIAL_APPLIES) : fail(parsed.error);
+	const isObject = raw !== null && typeof raw === "object" && !Array.isArray(raw);
+	const prune = isObject ? parsePruneRules(raw as Record<string, unknown>, DEFAULT_PRUNE_RULES) : { rules: { ...DEFAULT_PRUNE_RULES }, errors: [] };
+	const result = { policy: parsed.policy, pruneRules: prune.rules };
+	// A policy error that stops the read gives the built-in policy. The valid prune rules still apply.
+	if (parsed.error !== undefined && !parsed.partial) return { ...result, error: error([parsed.error, ...prune.errors].join(" "), builtIn) };
+	const errors = [...(parsed.error !== undefined ? [parsed.error] : []), ...prune.errors];
+	return errors.length === 0 ? result : { ...result, error: error(errors.join(" "), PARTIAL_APPLIES) };
 }
 
 /** The end of a warning for a bad percent key: only that key keeps the package value. */

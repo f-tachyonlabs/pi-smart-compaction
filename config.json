@@ -1,5 +1,5 @@
 {
-  "_about": "Compaction policy of pi-smart-compaction. The threshold is min(window - reserve, maxPercent of the window, max(ceilingPercent of the window, limit)). The reserve is responseReserve. For a window below smallWindow, the reserve is smallWindowReserveFraction of the window. The summary word limit uses min(threshold, limit). The context notes are at notePercents of the window. A note counts only if it is at least noteFloor and below the threshold. After a compaction, a note counts only if it is at least noteGrowthFactor times the first measurement. A user file <agent dir>/smart-compaction.json can override single keys.",
+  "_about": "Compaction policy of pi-smart-compaction. The threshold is min(window - reserve, maxPercent of the window, max(ceilingPercent of the window, limit)). The reserve is responseReserve. For a window below smallWindow, the reserve is smallWindowReserveFraction of the window. The summary word limit uses min(threshold, limit). The context notes are at notePercents of the window. A note counts only if it is at least noteFloor and below the threshold. After a compaction, a note counts only if it is at least noteGrowthFactor times the first measurement. A user file <agent dir>/smart-compaction.json can override single keys. The prune rules (pruneAfterRequests, pruneMinChars, pruneIdleMarginSeconds) apply only when the prune switch is test or on.",
   "limit": 192000,
   "responseReserve": 32768,
   "smallWindow": 131072,
@@ -14,5 +14,8 @@
     40
   ],
   "noteFloor": 90000,
-  "noteGrowthFactor": 1.5
+  "noteGrowthFactor": 1.5,
+  "pruneAfterRequests": 5,
+  "pruneMinChars": 2200,
+  "pruneIdleMarginSeconds": 30
 }

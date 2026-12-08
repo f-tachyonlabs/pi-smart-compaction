@@ -1,6 +1,6 @@
 // Names that lib/extension.ts and lib/command.ts both use.
 import type { PrepareCompaction } from "./pi-internal.ts";
-import type { EffectiveCompaction, Policy } from "./policy.ts";
+import type { EffectiveCompaction, Policy, PruneRules } from "./policy.ts";
 import type { ReasoningCounts } from "./reasoning.ts";
 import type { SwitchName, SwitchSource, Switches } from "./switches.ts";
 
@@ -14,6 +14,8 @@ export const REASONING_ENV = "PI_SMART_COMPACTION_REASONING";
 export const TRIGGER_ENV = "PI_SMART_COMPACTION_TRIGGER";
 /** If this environment variable is "off", compact_context uses only the pi summary. Subagents inherit it. */
 export const CACHED_SUMMARY_ENV = "PI_SMART_COMPACTION_CACHED_SUMMARY";
+/** The prune switch: "off" (the default), "test", or "on". Subagents inherit it. */
+export const PRUNE_ENV = "PI_SMART_COMPACTION_PRUNE";
 
 export interface SettingsManagerLike {
 	getCompactionSettings(model: unknown): EffectiveCompaction;
@@ -60,6 +62,14 @@ export interface ExtensionState {
 	switchSources: Record<SwitchName, SwitchSource>;
 	/** The policy: config.json of the package, with the policy keys of smart-compaction.json over it. Each reader uses this value. */
 	policy: Policy;
+	/** The prune rules: config.json of the package, with the prune rules of smart-compaction.json over it. */
+	pruneRules: PruneRules;
+	/** The source of each prune rule. */
+	pruneRuleSources: Record<keyof PruneRules, "package" | "file">;
+	/** The counts of the prunes in this session. */
+	prune?: PruneState;
+	/** The sources of other extensions that may also remove tool output from the requests. */
+	otherPruners?: string[];
 	/** The counts of the reasoning removal in this session. */
 	reasoning?: ReasoningCounts;
 	/**
@@ -96,6 +106,20 @@ export interface CachedSummaryState {
 	fallback: number;
 	/** The reason of the last fallback. */
 	lastReason?: string;
+}
+
+/** The state and the counts of the prunes in this session. */
+export interface PruneState {
+	/** The cold points where the package selected tool output. */
+	coldPoints: number;
+	/** The tool results that the package selected. */
+	items: number;
+	/** The characters of the selected tool results. */
+	chars: number;
+	/** The calls of recall_output. */
+	recalls: number;
+	/** The arm of this session, as in the arm record. */
+	arm?: "on" | "off";
 }
 
 /** The marker in details.smartCompaction of each compaction entry that the package writes. pi-compaction-measure reads it. */

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { CODES } from "../lib/codes.ts";
 import { runStatus } from "../lib/command.ts";
-import { DEFAULT_POLICY } from "../lib/policy.ts";
+import { DEFAULT_POLICY, DEFAULT_PRUNE_RULES } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
 import { resultLine } from "../lib/result-line.ts";
 import type { ExtensionState } from "../lib/shared.ts";
@@ -99,8 +99,10 @@ describe("README", () => {
 			};
 			const state: ExtensionState = {
 				switches: { ...DEFAULT_SWITCHES },
-				switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default" },
+				switchSources: { summary: "default", style: "default", trigger: "default", reasoning: "default", cachedSummary: "default", prune: "default" },
 				policy: DEFAULT_POLICY,
+				pruneRules: DEFAULT_PRUNE_RULES,
+				pruneRuleSources: { pruneAfterRequests: "package", pruneMinChars: "package", pruneIdleMarginSeconds: "package" },
 				tool: "on",
 				reasoning: newReasoningCounts(),
 				cachedSummary: { mode: "on", cache: 0, fallback: 0 },

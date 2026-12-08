@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	DEFAULT_POLICY,
+	DEFAULT_PRUNE_RULES,
 	type ModelInfo,
+	PARTIAL_APPLIES,
 	PI_DEFAULTS,
 	buildCompactionBlock,
 	compactionStart,
@@ -13,6 +15,8 @@ import {
 	mergeModelLists,
 	modelValues,
 	noteValues,
+	PRUNE_RULE_KEYS,
+	parsePruneRules,
 	percentOf,
 	policyWarnings,
 	resolveValue,
@@ -276,17 +280,55 @@ describe("policyWarnings", () => {
 
 describe("loadPolicy", () => {
 	test("missing file: the defaults, no error", () => {
-		expect(loadPolicy(tmpDir())).toEqual({ policy: DEFAULT_POLICY });
+		expect(loadPolicy(tmpDir())).toEqual({ policy: DEFAULT_POLICY, pruneRules: DEFAULT_PRUNE_RULES });
 	});
 
 	test("partial file: given keys apply, other keys keep the defaults", () => {
 		const d = tmpDir();
 		writeFileSync(join(d, "config.json"), JSON.stringify({ _about: "x", limit: 150_000 }));
-		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, limit: 150_000 } });
+		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, limit: 150_000 }, pruneRules: DEFAULT_PRUNE_RULES });
 	});
 
 	test("the config.json of the package agrees with the defaults", () => {
-		expect(loadPolicy(PKG)).toEqual({ policy: DEFAULT_POLICY });
+		expect(loadPolicy(PKG)).toEqual({ policy: DEFAULT_POLICY, pruneRules: DEFAULT_PRUNE_RULES });
+		// The file states each prune rule, and the _about text says when the rules apply.
+		const raw = JSON.parse(readFileSync(join(PKG, "config.json"), "utf8"));
+		for (const key of PRUNE_RULE_KEYS) expect(raw[key]).toBe(DEFAULT_PRUNE_RULES[key]);
+		expect(raw._about).toEndWith(
+			" The prune rules (pruneAfterRequests, pruneMinChars, pruneIdleMarginSeconds) apply only when the prune switch is test or on.",
+		);
+	});
+
+	test("the prune keys of config.json go to pruneRules and not to the policy", () => {
+		const d = tmpDir();
+		writeFileSync(join(d, "config.json"), JSON.stringify({ limit: 150_000, pruneAfterRequests: 7, pruneIdleMarginSeconds: 0 }));
+		expect(loadPolicy(d)).toEqual({
+			policy: { ...DEFAULT_POLICY, limit: 150_000 },
+			pruneRules: { ...DEFAULT_PRUNE_RULES, pruneAfterRequests: 7, pruneIdleMarginSeconds: 0 },
+		});
+	});
+
+	test("a bad prune key in config.json: SC_POLICY_FILE, and the valid keys apply", () => {
+		const d = tmpDir();
+		const file = join(d, "config.json");
+		writeFileSync(file, JSON.stringify({ limit: 150_000, pruneAfterRequests: 0, pruneMinChars: 3_000 }));
+		const r = loadPolicy(d);
+		expect(r.policy).toEqual({ ...DEFAULT_POLICY, limit: 150_000 });
+		expect(r.pruneRules).toEqual({ ...DEFAULT_PRUNE_RULES, pruneMinChars: 3_000 });
+		expect(r.error).toBe(`smart-compaction: ${file}: "pruneAfterRequests" must be an integer from 1 to 100. ${PARTIAL_APPLIES}\nFix ${file}. (SC_POLICY_FILE)`);
+		// A bad prune key and a bad percent key give one error with both reasons.
+		writeFileSync(file, JSON.stringify({ maxPercent: 5, pruneMinChars: 100 }));
+		const both = loadPolicy(d);
+		expect(both.policy).toEqual(DEFAULT_POLICY);
+		expect(both.pruneRules).toEqual(DEFAULT_PRUNE_RULES);
+		expect(both.error).toContain('"maxPercent" must be a number from 10 to 100. "pruneMinChars" must be an integer from 200 to 1,000,000.');
+		expect(both.error).toContain(PARTIAL_APPLIES);
+		// A policy error that stops the read keeps the valid prune keys.
+		writeFileSync(file, JSON.stringify({ limit: 10, pruneMinChars: 3_000 }));
+		const fatal = loadPolicy(d);
+		expect(fatal.policy).toEqual(DEFAULT_POLICY);
+		expect(fatal.pruneRules).toEqual({ ...DEFAULT_PRUNE_RULES, pruneMinChars: 3_000 });
+		expect(fatal.error).toContain("The built-in policy applies.");
 	});
 
 	test("the default limit is 192,000 (an 8,000-token margin under 200,000 for the pi token estimate)", () => {
@@ -301,7 +343,7 @@ describe("loadPolicy", () => {
 		expect(r.policy).toEqual(DEFAULT_POLICY);
 		expect(r.error).toContain('"limit" must be at least 50,000.');
 		writeFileSync(join(d, "config.json"), JSON.stringify({ limit: 50_000 }));
-		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, limit: 50_000 } });
+		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, limit: 50_000 }, pruneRules: DEFAULT_PRUNE_RULES });
 	});
 
 	test("the default noteGrowthFactor is 1.5", () => {
@@ -312,13 +354,13 @@ describe("loadPolicy", () => {
 		const given = { ceilingPercent: 50, maxPercent: 70, notePercents: [10, 20], noteFloor: 1000, noteGrowthFactor: 2 };
 		const d = tmpDir();
 		writeFileSync(join(d, "config.json"), JSON.stringify(given));
-		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, ...given } });
+		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, ...given }, pruneRules: DEFAULT_PRUNE_RULES });
 	});
 
 	test("an empty notePercents list is valid", () => {
 		const d = tmpDir();
 		writeFileSync(join(d, "config.json"), JSON.stringify({ notePercents: [] }));
-		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, notePercents: [] } });
+		expect(loadPolicy(d)).toEqual({ policy: { ...DEFAULT_POLICY, notePercents: [] }, pruneRules: DEFAULT_PRUNE_RULES });
 	});
 
 	test("the error texts of the percent keys", () => {
@@ -348,7 +390,7 @@ describe("loadPolicy", () => {
 		const d = tmpDir();
 		writeFileSync(join(d, "config.json"), JSON.stringify({ maxPercent: 50 }));
 		const r = loadPolicy(d);
-		expect(r).toEqual({ policy: { ...DEFAULT_POLICY, maxPercent: 50 } });
+		expect(r).toEqual({ policy: { ...DEFAULT_POLICY, maxPercent: 50 }, pruneRules: DEFAULT_PRUNE_RULES });
 		expect(modelValues(1_000_000, r.policy).threshold).toBe(500_000);
 		// Both keys, and the ceiling above the maximum: the ceiling gets the package value, and the maximum of the file stays.
 		writeFileSync(join(d, "config.json"), JSON.stringify({ ceilingPercent: 70, maxPercent: 50 }));
@@ -414,4 +456,26 @@ describe("loadPolicy", () => {
 			expect(r.error).toContain(key);
 		});
 	}
+});
+
+describe("prune rules", () => {
+	test("the defaults, the keys, and a frozen object", () => {
+		expect(DEFAULT_PRUNE_RULES).toEqual({ pruneAfterRequests: 5, pruneMinChars: 2_200, pruneIdleMarginSeconds: 30 });
+		expect(Object.isFrozen(DEFAULT_PRUNE_RULES)).toBe(true);
+		expect([...PRUNE_RULE_KEYS]).toEqual(["pruneAfterRequests", "pruneMinChars", "pruneIdleMarginSeconds"]);
+	});
+
+	test("parsePruneRules checks each key alone, and the ends of each range are valid", () => {
+		const base = { ...DEFAULT_PRUNE_RULES, pruneMinChars: 4_000 };
+		expect(parsePruneRules({}, base)).toEqual({ rules: base, errors: [] });
+		expect(parsePruneRules({ pruneAfterRequests: 1, pruneMinChars: 200, pruneIdleMarginSeconds: 0, limit: 1 }, base)).toEqual({
+			rules: { pruneAfterRequests: 1, pruneMinChars: 200, pruneIdleMarginSeconds: 0 },
+			errors: [],
+		});
+		expect(parsePruneRules({ pruneAfterRequests: 100, pruneMinChars: 1_000_000, pruneIdleMarginSeconds: 3_600 }, base).errors).toEqual([]);
+		expect(parsePruneRules({ pruneAfterRequests: null, pruneMinChars: 199, pruneIdleMarginSeconds: 60 }, base)).toEqual({
+			rules: { ...base, pruneIdleMarginSeconds: 60 },
+			errors: ['"pruneAfterRequests" must be an integer from 1 to 100.', '"pruneMinChars" must be an integer from 200 to 1,000,000.'],
+		});
+	});
 });
