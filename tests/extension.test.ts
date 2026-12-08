@@ -672,6 +672,20 @@ describe("warnings", () => {
 		expect(state.otherPackages).toEqual([]);
 	});
 
+	test("session_start records the other pruning packages only with prune test or on", async () => {
+		const commands = [{ name: "prune", source: "extension", sourceInfo: { path: "/x/p.ts", source: "npm:pi-prune" } }];
+		for (const value of ["test", "on"]) {
+			const { pi, state } = setup({ env: { PI_SMART_COMPACTION_PRUNE: value } });
+			(pi as any).getCommands = () => commands;
+			await pi.emit("session_start", { reason: "startup" }, fakeCtx().ctx);
+			expect(state.otherPruners).toEqual(["npm:pi-prune"]);
+		}
+		const { pi, state } = setup({ env: {} });
+		(pi as any).getCommands = () => commands;
+		await pi.emit("session_start", { reason: "startup" }, fakeCtx().ctx);
+		expect(state.otherPruners).toBeUndefined();
+	});
+
 	test("a new session shows the load errors again: one time in each session", async () => {
 		const d = tmpDir();
 		cpSync(join(PKG, "policy"), join(d, "policy"), { recursive: true });

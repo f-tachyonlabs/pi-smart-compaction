@@ -58,6 +58,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 ```
 smart-compaction 0.1.3: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
+Prune: off.
 ```
 
 `/smart-compaction details` shows the full status: the switches and their sources, the opt-in, the note values, the tool minimum, and the counts of this session.

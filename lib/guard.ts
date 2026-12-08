@@ -2,6 +2,7 @@
 // - The conflict guard (toolOwner): another extension that owns the compact_context tool makes this package passive.
 // - The hint (otherCompactionPackages): pi runs the summary hook of each package, one after the other, and keeps only the
 //   last result. Each hook still pays for its own summary. This finds the likely other packages by name.
+// - The prune hint (otherPruningPackages): another package that also removes tool output can change the same requests.
 import { realpathSync } from "node:fs";
 import { resolve, win32 } from "node:path";
 
@@ -37,24 +38,49 @@ export function samePath(a: string, b: string, platform: NodeJS.Platform = proce
 }
 
 /**
- * The sources of the other extensions with "compact" (any case) in the name of a command or a tool. Prompt and skill commands,
- * built-in tools, and the commands and tools of this package do not count. The result is sorted, with each source one time.
+ * The sources of the other extensions with a name that matches the pattern, in a command or a tool. Prompt and skill
+ * commands, built-in tools, and the commands and tools of this package do not count. The result is sorted, with each source
+ * one time.
  */
+function otherPackagesNamed(
+	pattern: RegExp,
+	commands: ReadonlyArray<{ name: string; source?: string; sourceInfo?: SourceRef }>,
+	tools: ReadonlyArray<{ name: string; sourceInfo?: SourceRef }>,
+	ownEntry: string,
+	platform: NodeJS.Platform,
+): string[] {
+	const found = new Set<string>();
+	const check = (name: string, info: SourceRef | undefined) => {
+		if (!info || typeof info.source !== "string" || typeof info.path !== "string") return;
+		if (!pattern.test(name) || info.source === "builtin" || samePath(info.path, ownEntry, platform)) return;
+		found.add(sourceLabel(info));
+	};
+	for (const command of commands) if (command.source === "extension") check(command.name, command.sourceInfo);
+	for (const tool of tools) check(tool.name, tool.sourceInfo);
+	return [...found].sort();
+}
+
+/** The sources of the other extensions with "compact" (any case) in the name of a command or a tool (otherPackagesNamed). */
 export function otherCompactionPackages(
 	commands: ReadonlyArray<{ name: string; source?: string; sourceInfo?: SourceRef }>,
 	tools: ReadonlyArray<{ name: string; sourceInfo?: SourceRef }>,
 	ownEntry: string,
 	platform: NodeJS.Platform = process.platform,
 ): string[] {
-	const found = new Set<string>();
-	const check = (name: string, info: SourceRef | undefined) => {
-		if (!info || typeof info.source !== "string" || typeof info.path !== "string") return;
-		if (!/compact/i.test(name) || info.source === "builtin" || samePath(info.path, ownEntry, platform)) return;
-		found.add(sourceLabel(info));
-	};
-	for (const command of commands) if (command.source === "extension") check(command.name, command.sourceInfo);
-	for (const tool of tools) check(tool.name, tool.sourceInfo);
-	return [...found].sort();
+	return otherPackagesNamed(/compact/i, commands, tools, ownEntry, platform);
+}
+
+/**
+ * The sources of the other extensions with "prune" (any case) in the name of a command or a tool (otherPackagesNamed).
+ * These extensions may also remove tool output from the requests.
+ */
+export function otherPruningPackages(
+	commands: ReadonlyArray<{ name: string; source?: string; sourceInfo?: SourceRef }>,
+	tools: ReadonlyArray<{ name: string; sourceInfo?: SourceRef }>,
+	ownEntry: string,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	return otherPackagesNamed(/prune/i, commands, tools, ownEntry, platform);
 }
 
 /** The name of the tool that the conflict guard checks. */

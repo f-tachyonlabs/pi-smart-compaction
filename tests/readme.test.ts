@@ -84,7 +84,7 @@ describe("README", () => {
 		const TMP = mkdtempSync(join(tmpdir(), "sc-readme-"));
 		afterAll(() => rmSync(TMP, { recursive: true, force: true }));
 
-		test("status: the short status for a 1M-window model, with pi's default settings and no opt-in", () => {
+		test("status: the short status for a 1M-window model, with pi's default settings, no opt-in, and prune off", () => {
 			writeFileSync(join(TMP, "settings.json"), "{}\n");
 			const ctx = {
 				hasUI: true,

@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { otherCompactionPackages, samePath, toolOwner } from "../lib/guard.ts";
+import { otherCompactionPackages, otherPruningPackages, samePath, toolOwner } from "../lib/guard.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "sc-guard-"));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -58,6 +58,25 @@ describe("otherCompactionPackages", () => {
 			{ name: "no_source", sourceInfo: undefined },
 		];
 		expect(otherCompactionPackages(commands, tools, OWN)).toEqual(["git:github.com/a/a", "npm:b"]);
+	});
+});
+
+describe("otherPruningPackages", () => {
+	test("otherPruningPackages: prune, pruner and unprune in any case; not builtin, not this package", () => {
+		const commands = [
+			{ name: "PRUNE", source: "extension", sourceInfo: info("/x/c.ts", "npm:c") },
+			{ name: "prune-notes", source: "prompt", sourceInfo: info("/x/prompts/prune.md", "local") },
+			{ name: "compactor", source: "extension", sourceInfo: info("/x/d.ts", "npm:d") },
+		];
+		const tools = [
+			{ name: "Pruner", sourceInfo: info("/x/b.ts", "npm:b") },
+			{ name: "unprune_output", sourceInfo: info("/x/a.ts", "git:github.com/a/a") },
+			{ name: "prune", sourceInfo: info("builtin:prune", "builtin") },
+			{ name: "prune_now", sourceInfo: info(OWN, "npm:pi-smart-compaction") },
+			{ name: "no_source", sourceInfo: undefined },
+		];
+		expect(otherPruningPackages(commands, tools, OWN)).toEqual(["git:github.com/a/a", "npm:b", "npm:c"]);
+		expect(otherPruningPackages([], [], OWN)).toEqual([]);
 	});
 });
 

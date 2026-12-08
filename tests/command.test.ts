@@ -2,7 +2,7 @@ import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { USAGE, cachedSummaryStatusLine, reasoningStatusLine, runDetails, runStatus, triggerStatusLines } from "../lib/command.ts";
+import { USAGE, cachedSummaryStatusLine, pruneStatusLine, reasoningStatusLine, runDetails, runStatus, triggerStatusLines } from "../lib/command.ts";
 import { register } from "../lib/extension.ts";
 import { DEFAULT_POLICY, DEFAULT_PRUNE_RULES, type ModelInfo, buildCompactionBlock, resolveValue } from "../lib/policy.ts";
 import { newReasoningCounts } from "../lib/reasoning.ts";
@@ -271,11 +271,12 @@ describe("short status and details", () => {
 	/** Old settings: pi compacts at 983,617 tokens for the 1M model. */
 	const OLD_SETTINGS = JSON.stringify({ compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 } });
 
-	test("no opt-in: two lines, the parts that are on, and the apply hint", () => {
+	test("no opt-in: three lines, the parts that are on, the apply hint, and the prune", () => {
 		const dir = agentDir(OLD_SETTINGS);
 		expect(runStatus(context(dir).ctx, deps(dir), onState())).toEqual([
 			`smart-compaction ${VERSION}: on for anthropic/claude-haiku-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).`,
 			"Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.",
+			"Prune: off.",
 		]);
 	});
 
@@ -294,7 +295,7 @@ describe("short status and details", () => {
 		const dir = agentDir(OLD_SETTINGS);
 		const lines = runStatus(context(dir, { model: undefined }).ctx, deps(dir), onState());
 		expect(lines[0]).toBe(`smart-compaction ${VERSION}: on for no model selected (plain summary, context notes, compact_context, cached summary, reasoning removal).`);
-		expect(lines).toHaveLength(2);
+		expect(lines).toHaveLength(3);
 		expect(lines[1]).toBe("Threshold: no model selected. Run /smart-compaction apply to opt in to the 60% threshold.");
 	});
 
@@ -318,13 +319,14 @@ describe("short status and details", () => {
 		writeState(dir, { ...OPT_IN, version: "0.1.2", changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
 		const lines = runStatus(context(dir).ctx, deps(dir), onState());
 		expect(lines[1]).toBe("Threshold: 600,000 tokens (60% of the window), smart-compaction policy.");
-		expect(lines[2]).toBe(
+		expect(lines[2]).toBe("Prune: off.");
+		expect(lines[3]).toBe(
 			"smart-compaction: the opt-in record is from an earlier version that wrote top-level values. Models that the registry did not have can get a wrong threshold.\nRun /smart-compaction apply. (SC_APPLY_AGAIN)",
 		);
 		// After the user changed the top-level value, the record does not apply, and the line goes away.
 		const changed = agentDir(JSON.stringify({ compaction: { ...buildCompactionBlock(MODELS), reserveTokens: 20_000 } }));
 		writeState(changed, { ...OPT_IN, version: "0.1.2", changes: [{ model: null, field: "reserveTokens", old: null, new: 32_769 }] });
-		expect(runStatus(context(changed).ctx, deps(changed), onState())).toHaveLength(2);
+		expect(runStatus(context(changed).ctx, deps(changed), onState())).toHaveLength(3);
 	});
 
 	test("status: compaction off gives SC_COMPACTION_OFF and no advice to run apply", () => {
@@ -345,11 +347,11 @@ describe("short status and details", () => {
 		expect(first).not.toContain("cached summary");
 	});
 
-	test("another package: a third line", () => {
+	test("another package: a fourth line", () => {
 		const dir = agentDir(OLD_SETTINGS);
 		const lines = runStatus(context(dir).ctx, deps(dir), onState({ otherPackages: ["npm:pi-cached-compaction"] }));
-		expect(lines).toHaveLength(3);
-		expect(lines[2]).toBe("Other packages may also change compaction: npm:pi-cached-compaction.");
+		expect(lines).toHaveLength(4);
+		expect(lines[3]).toBe("Other packages may also change compaction: npm:pi-cached-compaction.");
 	});
 
 	test("details: each switch with its source, the opt-in line, and the other packages", () => {
@@ -364,6 +366,90 @@ describe("short status and details", () => {
 		expect(runDetails(context(dir).ctx, deps(dir), fromFile)).toContain("Opt-in: apply ran at 2026-12-05T10:00:00.000Z (version 0.1.0).");
 	});
 
+	/** A state where prune has this value from this source. */
+	const pruneState = (value: "off" | "test" | "on", source: "env" | "file" | "default", over: Partial<ExtensionState> = {}) => {
+		const state = onState(over);
+		return { ...state, switches: { ...state.switches, prune: value }, switchSources: { ...state.switchSources, prune: source } } as ExtensionState;
+	};
+	const afterThreshold = (lines: string[]) => lines[lines.findIndex((line) => line.startsWith("Threshold:")) + 1];
+
+	test('status: prune off gives "Prune: off."', () => {
+		const dir = agentDir(OLD_SETTINGS);
+		expect(afterThreshold(runStatus(context(dir).ctx, deps(dir), onState()))).toBe("Prune: off.");
+		// A settings load failure also gives the prune line after the threshold line.
+		const failing = { ...deps(dir), SettingsManager: { create: () => ({ getCompactionSettings: () => { throw new Error("bad"); }, getRetrySettings: () => ({}) }) } };
+		expect(afterThreshold(runStatus(context(dir).ctx, failing, onState()))).toBe("Prune: off.");
+		// Passive mode: no prune line.
+		const passive = runStatus(context(dir).ctx, deps(dir), pruneState("on", "env", { passive: { owner: "npm:x" } }));
+		expect(passive.join("\n")).not.toContain("Prune");
+	});
+
+	test("status: prune on from the file, with the counts", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const state = pruneState("on", "file", { prune: { coldPoints: 2, items: 14, chars: 52_000, recalls: 1 } });
+		expect(afterThreshold(runStatus(context(dir).ctx, deps(dir), state))).toBe(
+			'Prune: on ("prune": "on" in smart-compaction.json). This session: 2 cold points, 14 items pruned, 52,000 characters removed, 1 recall.',
+		);
+		expect(pruneStatusLine(pruneState("on", "env", { prune: { coldPoints: 1, items: 1, chars: 1, recalls: 2 } }))).toBe(
+			"Prune: on (PI_SMART_COMPACTION_PRUNE=on). This session: 1 cold point, 1 item pruned, 1 characters removed, 2 recalls.",
+		);
+	});
+
+	test("status: test mode shows the arm of this window", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const state = pruneState("test", "env", { prune: { coldPoints: 0, items: 0, chars: 0, recalls: 0, arm: "off" } });
+		expect(afterThreshold(runStatus(context(dir).ctx, deps(dir), state))).toBe(
+			"Prune: test (PI_SMART_COMPACTION_PRUNE=test), this window: off. This session: 0 cold points, 0 items pruned, 0 characters removed, 0 recalls.",
+		);
+		expect(pruneStatusLine(pruneState("test", "env", { prune: { coldPoints: 3, items: 4, chars: 5, recalls: 0, arm: "on" } }))).toStartWith(
+			"Prune: test (PI_SMART_COMPACTION_PRUNE=test), this window: on. This session: 3 cold points",
+		);
+		// Before the first arm, and before the first session_start (no counts yet).
+		expect(pruneStatusLine(pruneState("test", "env", { prune: { coldPoints: 0, items: 0, chars: 0, recalls: 0 } }))).toBe(
+			"Prune: test (PI_SMART_COMPACTION_PRUNE=test), this window: not known yet. This session: 0 cold points, 0 items pruned, 0 characters removed, 0 recalls.",
+		);
+		expect(pruneStatusLine(pruneState("test", "env"))).toBe(
+			"Prune: test (PI_SMART_COMPACTION_PRUNE=test), this window: not known yet. This session: 0 cold points, 0 items pruned, 0 characters removed, 0 recalls.",
+		);
+	});
+
+	test("details: the switches line names prune, and one line gives the prune rules and their sources", () => {
+		const dir = agentDir();
+		const state = onState({
+			pruneRules: { pruneAfterRequests: 5, pruneMinChars: 2_200, pruneIdleMarginSeconds: 30 },
+			pruneRuleSources: { pruneAfterRequests: "package", pruneMinChars: "package", pruneIdleMarginSeconds: "file" },
+		});
+		const lines = runDetails(context(dir).ctx, deps(dir), state);
+		const switches = lines.findIndex((line) => line.startsWith("Switches:"));
+		expect(lines[switches]).toEndWith(", prune: off (default).");
+		expect(lines[switches + 1]).toBe(
+			"Prune rules: pruneAfterRequests 5 (package), pruneMinChars 2,200 (package), pruneIdleMarginSeconds 30 (smart-compaction.json).",
+		);
+		// The prune status line follows the cached-summary line.
+		const cached = lines.findIndex((line) => line.startsWith("Cached summary:"));
+		expect(lines[cached + 1]).toBe("Prune: off.");
+	});
+
+	test("status: the pruner hint only with prune test or on", () => {
+		const dir = agentDir(OLD_SETTINGS);
+		const hint = "Other packages may also prune tool output: npm:pi-prune.";
+		for (const value of ["test", "on"] as const) {
+			const state = pruneState(value, "file", { otherPruners: ["npm:pi-prune"], otherPackages: ["npm:x"] });
+			const lines = runStatus(context(dir).ctx, deps(dir), state);
+			expect(lines.at(-1)).toBe(hint);
+			expect(lines.at(-2)).toBe("Other packages may also change compaction: npm:x.");
+			expect(runDetails(context(dir).ctx, deps(dir), state)).toContain(hint);
+		}
+		const off = pruneState("off", "default", { otherPruners: ["npm:pi-prune"] });
+		expect(runStatus(context(dir).ctx, deps(dir), off).join("\n")).not.toContain("prune tool output");
+		expect(runDetails(context(dir).ctx, deps(dir), off).join("\n")).not.toContain("prune tool output");
+		// Passive mode: this package prunes nothing, so no hint.
+		const passive = pruneState("on", "file", { otherPruners: ["npm:pi-prune"], passive: { owner: "npm:y" } });
+		expect(runStatus(context(dir).ctx, deps(dir), passive).join("\n")).not.toContain("prune tool output");
+		// An empty list gives no line.
+		expect(runStatus(context(dir).ctx, deps(dir), pruneState("on", "file", { otherPruners: [] })).join("\n")).not.toContain("prune tool output");
+	});
+
 	test("the command: no argument and status give the short status; details gives the full list", async () => {
 		const pi = fakePi();
 		const dir = agentDir();
@@ -372,7 +458,7 @@ describe("short status and details", () => {
 		await pi.commands["smart-compaction"].handler("", ctx);
 		await pi.commands["smart-compaction"].handler("status", ctx);
 		await pi.commands["smart-compaction"].handler("details", ctx);
-		expect(notes[0].split("\n")).toHaveLength(2);
+		expect(notes[0].split("\n")).toHaveLength(3);
 		expect(notes[1]).toBe(notes[0]);
 		expect(notes[2]).toContain("Registry: 2 models");
 	});

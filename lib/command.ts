@@ -5,7 +5,9 @@ import { CODES, ScError, scText } from "./codes.ts";
 import {
 	type EffectiveCompaction,
 	type ModelInfo,
+	PRUNE_RULE_KEYS,
 	type Policy,
+	type PruneRules,
 	buildCompactionBlock,
 	compactionStart,
 	isValidWindow,
@@ -34,7 +36,7 @@ import {
 } from "./settings-file.ts";
 import { type Deps, type ExtensionState, PACKAGE_ID, isVirtualModel } from "./shared.ts";
 import { type OptInState, STATE_FILE, deleteState, mergeStateChanges, needsApplyAgain, readStateChecked, writeState } from "./state.ts";
-import { type SwitchName, switchReason } from "./switches.ts";
+import { type SwitchName, USER_FILE, switchReason } from "./switches.ts";
 
 export const USAGE = "Usage: /smart-compaction [status | details | apply [--yes] | reset [--yes]]";
 
@@ -462,6 +464,34 @@ export function cachedSummaryStatusLine(state: ExtensionState): string {
 	return `Cached summary: on (anthropic models with a cache price only). This session: ${fmt(cs.cache)} from the cache, ${fmt(cs.fallback)} ${cs.fallback === 1 ? "fallback" : "fallbacks"} to the pi summary.${last}`;
 }
 
+/** The word for a count: the singular for 1, else the plural. */
+const counted = (n: number, one: string, many: string) => `${fmt(n)} ${n === 1 ? one : many}`;
+
+/**
+ * The status line of the prune, with the counts of this session. In test mode, the line also gives the arm of this window.
+ * Before the first session_start, the counts are 0.
+ */
+export function pruneStatusLine(state: ExtensionState): string {
+	const mode = state.switches.prune;
+	if (mode === "off") return "Prune: off.";
+	const reason = switchReason(state.switches, state.switchSources, "prune");
+	const p = state.prune ?? { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
+	const window = mode === "test" ? `, this window: ${p.arm ?? "not known yet"}` : "";
+	const counts = [
+		counted(p.coldPoints, "cold point", "cold points"),
+		counted(p.items, "item pruned", "items pruned"),
+		`${fmt(p.chars)} characters removed`,
+		counted(p.recalls, "recall", "recalls"),
+	];
+	return `Prune: ${mode} (${reason})${window}. This session: ${counts.join(", ")}.`;
+}
+
+/** The line of the prune rules, each with its source. */
+function pruneRulesLine(state: ExtensionState): string {
+	const source = (name: keyof PruneRules) => (state.pruneRuleSources[name] === "file" ? USER_FILE : "package");
+	return `Prune rules: ${PRUNE_RULE_KEYS.map((name) => `${name} ${fmt(state.pruneRules[name])} (${source(name)})`).join(", ")}.`;
+}
+
 /** The status line of passive mode. */
 const passiveLine = (deps: Deps, owner: string) => `${PACKAGE_ID} ${packageVersion(deps)}: passive (another package owns compact_context: ${owner}).`;
 
@@ -479,8 +509,8 @@ function partsOn(state: ExtensionState): string[] {
 }
 
 /**
- * The short status, 2 or 3 lines: what is on for the current model; the threshold and the opt-in state; and the other
- * packages that may also change compaction.
+ * The short status: what is on for the current model; the threshold and the opt-in state; the prune; and the other
+ * packages that may also change compaction or prune tool output. In passive mode: the passive line and the other packages.
  */
 export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[] {
 	if (state.passive) return [passiveLine(deps, state.passive.owner), ...otherPackagesLines(state)];
@@ -499,7 +529,7 @@ export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[]
 			enabled = effective.enabled;
 		} catch (err) {
 			lines.push(`Threshold: unknown, the compaction settings do not load (${(err as Error).message}).`);
-			return [...lines, ...otherPackagesLines(state)];
+			return [...lines, pruneStatusLine(state), ...otherPackagesLines(state)];
 		}
 	}
 	if (record.error) lines.push(`Threshold: unknown opt-in, the state file is not valid. Run /smart-compaction details.`);
@@ -516,7 +546,7 @@ export function runStatus(ctx: any, deps: Deps, state: ExtensionState): string[]
 		);
 	}
 	const again = record.state ? applyAgainLine(deps.getAgentDir(), record.state) : undefined;
-	return [...lines, ...(again ? [again] : []), ...otherPackagesLines(state)];
+	return [...lines, pruneStatusLine(state), ...(again ? [again] : []), ...otherPackagesLines(state)];
 }
 
 /** The SC_APPLY_AGAIN text, or undefined. A settings.json that does not parse gives undefined: other lines report it. */
@@ -533,9 +563,14 @@ export function applyAgainLine(agentDir: string, record: OptInState): string | u
 
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
-/** The hint line about other packages, or nothing. */
-const otherPackagesLines = (state: ExtensionState) =>
-	state.otherPackages && state.otherPackages.length > 0 ? [`Other packages may also change compaction: ${state.otherPackages.join(", ")}.`] : [];
+/** The hint lines about other packages: compaction, then the prune (only with prune test or on). Or nothing. */
+const otherPackagesLines = (state: ExtensionState) => {
+	const lines = state.otherPackages && state.otherPackages.length > 0 ? [`Other packages may also change compaction: ${state.otherPackages.join(", ")}.`] : [];
+	// In passive mode, this package removes no tool output, so no other package can conflict with it.
+	const pruning = !state.passive && (state.switches.prune === "test" || state.switches.prune === "on");
+	if (pruning && state.otherPruners && state.otherPruners.length > 0) lines.push(`Other packages may also prune tool output: ${state.otherPruners.join(", ")}.`);
+	return lines;
+};
 
 /** The line of the switches, each with its source. */
 function switchesLine(state: ExtensionState): string {
@@ -551,14 +586,15 @@ function optInLine(record: { state?: OptInState; error?: { message: string } }):
 }
 
 /**
- * The full status lines: version, switches, opt-in, summary instructions, reasoning removal, the active model, context notes,
- * the compact_context tool, the cached summary, registry drift, and the other packages.
+ * The full status lines: version, switches, prune rules, opt-in, summary instructions, reasoning removal, the active model,
+ * context notes, the compact_context tool, the cached summary, the prune, registry drift, and the other packages.
  */
 export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[] {
 	const policy = state.policy;
 	const lines = [
 		state.passive ? passiveLine(deps, state.passive.owner) : `${PACKAGE_ID} ${packageVersion(deps)}`,
 		switchesLine(state),
+		pruneRulesLine(state),
 		optInLine(readStateChecked(deps.getAgentDir())),
 		summaryStatusLine(state),
 		reasoningStatusLine(state),
@@ -583,7 +619,7 @@ export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[
 	if (model && isValidWindow(model.contextWindow) && loadError !== undefined) {
 		const key = `${model.provider}/${model.id}`;
 		lines.push(`Model: ${key}, window ${fmt(model.contextWindow)}.`);
-		lines.push(`Compaction settings: do not load for ${key} (${loadError}). (SC_SETTINGS_LOAD)`, cachedSummaryStatusLine(state));
+		lines.push(`Compaction settings: do not load for ${key} (${loadError}). (SC_SETTINGS_LOAD)`, cachedSummaryStatusLine(state), pruneStatusLine(state));
 	} else if (model && isValidWindow(model.contextWindow) && effective) {
 		const key = `${model.provider}/${model.id}`;
 		const wanted = modelValues(model.contextWindow, policy);
@@ -595,9 +631,9 @@ export function runDetails(ctx: any, deps: Deps, state: ExtensionState): string[
 		const promptTokens = Math.round((ctx.getSystemPrompt?.() ?? "").length / 4);
 		const warnings = policyWarnings(key, model.contextWindow, effective, promptTokens, policy);
 		lines.push(warnings.length > 0 ? `Drift: ${warnings.join(" ")}` : "Drift: none.");
-		lines.push(...triggerStatusLines(state, model, effective, policy), cachedSummaryStatusLine(state));
+		lines.push(...triggerStatusLines(state, model, effective, policy), cachedSummaryStatusLine(state), pruneStatusLine(state));
 	} else {
-		lines.push("Model: none selected.", ...triggerStatusLines(state, undefined, undefined, policy), cachedSummaryStatusLine(state));
+		lines.push("Model: none selected.", ...triggerStatusLines(state, undefined, undefined, policy), cachedSummaryStatusLine(state), pruneStatusLine(state));
 	}
 	const models = listModels(ctx).filter((m) => isValidWindow(m.contextWindow));
 	let drift = 0;

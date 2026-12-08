@@ -11,7 +11,7 @@ import {
 	policyWarnings,
 	summaryWordLimit,
 } from "./policy.ts";
-import { otherCompactionPackages, toolOwner } from "./guard.ts";
+import { otherCompactionPackages, otherPruningPackages, toolOwner } from "./guard.ts";
 import { type ResultLineData, estimateAfter, resultLine } from "./result-line.ts";
 import { countResult, newReasoningCounts, trimReasoning } from "./reasoning.ts";
 import { type Deps, type ExtensionState, type Marker, PACKAGE_ID, isVirtualModel } from "./shared.ts";
@@ -104,6 +104,8 @@ export function register(realPi: any, deps: Deps): ExtensionState {
 		}
 		// The other extensions that may also change compaction. In passive mode, the warning already names the owner.
 		state.otherPackages = otherCompactionPackages(commands, tools, deps.entryPath).filter((name) => name !== owner);
+		// The other extensions that may also remove tool output. Only with prune test or on: the hint is not necessary with prune off.
+		if (switches.prune === "test" || switches.prune === "on") state.otherPruners = otherPruningPackages(commands, tools, deps.entryPath);
 	});
 
 	// After /smart-compaction apply or reset, the old instance reloads the session and shows its result with the ctx of this
