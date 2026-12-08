@@ -18,6 +18,7 @@ Or download the binary for your system from the [releases](https://github.com/f-
 
 ```
 pi-compaction-measure [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH...]
+pi-compaction-measure --prune [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH...]
 ```
 
 | Option | Effect |
@@ -26,6 +27,7 @@ pi-compaction-measure [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH..
 | `--json` | One JSON object for each session file, one on each line, and no table. |
 | `--since YYYY-MM-DD` | Use only the compactions on this day or later (UTC). A date that the calendar does not have (for example `2026-02-30`) is a usage error, exit code 2. |
 | `--until YYYY-MM-DD` | Use only the compactions on this day or earlier (UTC). |
+| `--prune` | Show only the prune report (see "Prune report"), and no compaction table. `--since` and `--until` then select the windows by the time of their first entry. With `--json`: one JSON object. Without `--prune`, the output does not change. |
 | `--help`, `--version` | Show the help or the version. |
 
 Without a path, the tool reads `PI_CODING_AGENT_SESSION_DIR`. If that variable is not set, it reads the `sessions` folder of the pi agent folder (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). If the `settings.json` of the agent folder sets `sessionDir` to another folder, the tool gives a warning (`SC_MEASURE_SESSION_DIR`) with the command for that folder.
@@ -100,6 +102,52 @@ Each item of `compactionsDetail`:
 | `window` | The assistant messages in the window (at most 40). |
 | `rereads` | `calls`, `paths`, and `tokens` (the characters of the results divided by 4) of the re-reads. |
 | `cachedAttemptReason` | The reason of a failed cached summary before a pi summary, or `null`. |
+
+## Prune report
+
+`--prune` shows the data of the prune switch of the package (`prune` set to `test` or `on`). The report shows the counts and costs only. It shows no tool output and no paths.
+
+**Request.** A request is an assistant message with a usage of more than 0 tokens and a stop reason that is not `error` or `aborted`. A failed attempt or an empty usage is not a request. It does not count in the windows, and it is not a touch of the cache.
+
+**Window.** The part of a branch between two compactions. The tool finds the window of each entry from the `parentId` chain, not from the order of the file. A file can hold several branches. The arm of a window comes from its first arm record (`smart-compaction:prune-arm`): `on`, `off`, or `none` when the window has no arm record.
+
+**Cold request (D5).** A request is cold when its cache write is 50% or more of its context (input + cache read + cache write). The tool cannot see the cache lifetime of each request, so the idle cause uses 330 s: the 5-minute cache plus the 30 s margin.
+
+The lines of the report, in order:
+
+| Line | Value |
+|---|---|
+| `Prune report:` | The sessions, and the windows of each arm. |
+| Window table | For each arm (`on`, `off`, `none`): windows, requests, mean context, request cost, and the cost of the warm pings (`cache_warm` entries). |
+| `Cold requests:` | The count and the cost of the cold requests by cause. Post-compaction: the first request after a compaction on its branch. Idle: more than 330 s since the last request or warm ping on its branch. Other: all other cold requests, for example the first request of a session. |
+| `Prunes:` | The applied prune records: records, items, characters, and the records of each trigger (`compaction`, `idle`). `Shadow:` the records that an `off` window wrote but did not apply. |
+| `Wrong cold guesses:` | The prune requests with a cache write below 50% of the context. The count uses the prune requests of the applied and the shadow records. The prune request is the nearest request before the prune record. Expected: 0. |
+| `Re-use:` | The applied and shadow items that the model used again in the same window: a `recall_output` call with the id of the item, a `bash` call with the same command, or a `read` call of the same path. The count starts at the prune request, because the first answer can call a tool before pi writes the record. A shadow item counts one time in each window. |
+| `Carried stubs:` | The windows that start with stubs from an earlier window, and the arm of the window that wrote each stub. pi keeps the edits of the entries that a compaction keeps. |
+| Arm table | For the windows whose arm record has mode `test`: windows, requests, cost per request, mean context, requests per window, re-reads per 100 requests (see "Columns"), `recall_output` calls per 100 requests, and the lost warming. |
+| `Saving:` | The parts of the measured saving (see below). |
+| `Arm check:` | The cost per request of the `on` windows against the `off` windows, with the 95% interval, also without the windows with carried stubs. `Arm check: no test-mode windows.` when an arm has no test-mode window. |
+| Verdict lines | `Extra re-use:` and `Measured saving:` (see below). Only when the data has arm records. |
+
+**Lost warming.** A final answer (stop reason `stop`), then the next request on the same path in the same window, with more than 330 s and at most 1,800 s between them, and no warm ping between them. The cost is the cache-write cost of the next request. A gap across a compaction does not count: the first request after a compaction is cold for another cause.
+
+**Measured saving.**
+
+- Gross: for each applied record, the removed tokens (characters / `charsPerToken`) times the sum of the per-token prices that the requests paid for their prefix. The requests are the prune request and the later requests of the same window that descend from it. The prune request, and each cold request, uses the cache-write price (`cost.cacheWrite` / `cacheWrite`). A warm request uses the cache-read price (`cost.cacheRead` / `cacheRead`).
+- Re-use cost: for the first re-use of each applied item, the tokens of its tool result times the sum of the per-token prices of the later requests of the window on the same path.
+- Extra re-use cost: the re-use cost × (a − s) / a, with a and s the re-use shares of the applied and the shadow items. It is 0 when a is 0 or s is more than a.
+- Lost warming with trigger off: the lost warming of the windows whose arm record has `trigger` `off`. With `trigger` on, the term is 0.
+- Net: gross − extra re-use cost − lost warming with trigger off. The share is the net divided by the request cost of the windows with an arm record.
+
+**Arm check.** The cost per request of the test-mode `on` windows divided by the cost per request of the test-mode `off` windows, minus 1, in percent. The 95% interval comes from a bootstrap: 2,000 draws, each draw takes the windows of each arm again at random (with replacement, the same counts). The generator is splitmix64 with the seed 20261207, so the same data gives the same interval. The check is not a rule: one week of windows gives an interval of about ±10% when the prune has no effect.
+
+**How to read the verdict lines.**
+
+- `Extra re-use: <x> points (<n> applied items, <m> shadow items) - <below | above> the 15-point stop rule.` The points are the re-use share of the applied items minus the re-use share of the shadow items. The stop rule: when the extra re-use is above 15 points after 100 or more applied items, set `prune` to `off`. Below 100 applied items or below 50 shadow items, the line says `not enough data yet`.
+- `Measured saving: $<x> (<y>% of request cost) after re-use - <above 0 | not above 0>. Arm check: ...` Below 100 applied items, the line says `not enough data yet`.
+- The on rule: when the net saving is above 0 and the extra re-use is at most 15 points, set `prune` to `on`. Else, examine the numbers before you decide. If the arm check interval is fully above 0 (`on` costs more), examine the numbers before you decide.
+
+With `--json`, the prune report is one object with the keys `sessions`, `windows`, `coldRequests`, `prunes`, `shadow`, `wrongGuesses`, `reuse`, `carried`, `lostWarming`, `arms`, `saving`, `armCheck`, and `verdicts`. The values are the same as in the text. Costs are in dollars, rounded to 6 decimals. Shares, percentages and means are not rounded. `armCheck` is `null` without test-mode `on` and `off` windows, and has `withoutCarried`. `verdicts` is `null` without arm records. Else it has `extraReuse` (`below`, `above`, or `not enough data`), `extraReusePoints`, and `saving` (`above 0`, `not above 0`, or `not enough data`).
 
 ## Exit codes
 

@@ -1,5 +1,6 @@
 //! The prune report: the windows of each session, the cold requests and their cause, the prune records, the wrong cold
-//! guesses, the re-use of pruned and shadow items, the carried stubs, the lost warming, and the arm rows.
+//! guesses, the re-use of pruned and shadow items, the carried stubs, the lost warming, the arm rows, the measured saving,
+//! and the arm check.
 //!
 //! A window is the part of a branch path between two compactions. The tool finds the window of each entry from the `parentId`
 //! chain, not from the file order: a file can hold several branches, and an entry of one branch can come after a compaction
@@ -19,6 +20,10 @@ pub const IDLE_SECONDS: f64 = 330.0;
 pub const ROOT: &str = "root";
 /// The maximum idle time in seconds of a lost-warming gap: 30 minutes (spec 6.9).
 pub const LOST_WARMING_MAX_SECONDS: f64 = 1_800.0;
+/// The draws of the bootstrap of the arm check (spec 6.9).
+pub const DRAWS: usize = 2_000;
+/// The seed of the splitmix64 generator of the bootstrap. The same data gives the same interval.
+pub const SEED: u64 = 20_261_207;
 
 /// One window of a session.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -381,6 +386,14 @@ pub struct PruneReport {
     pub carried: Carried,
     /// The arm rows "on" and "off" of the test-mode windows, in this order.
     pub arms: Vec<ArmRow>,
+    /// True when one or more windows have an arm record. Only then does the text have the verdict lines.
+    pub arm_records: bool,
+    /// The measured saving of the applied prunes (eng R1).
+    pub saving: Saving,
+    /// The arm check of the test-mode windows. None without test-mode on windows and off windows.
+    pub arm_check: Option<ArmCheck>,
+    /// The arm check without the windows that start with carried stubs (oracle O11). None when an arm then has no window.
+    pub arm_check_without_carried: Option<ArmCheck>,
 }
 
 /// The arm row of a window: "on", "off", or "none" (no arm record, or an arm of another value).
@@ -474,6 +487,12 @@ pub fn report(sessions: &[SessionPrune]) -> PruneReport {
     r.reuse_items = sessions.iter().flat_map(reuse_items).collect();
     r.carried = carried(sessions);
     r.arms = arm_rows(sessions, false);
+    r.arm_records = sessions
+        .iter()
+        .any(|s| s.windows.iter().any(|w| w.arm.is_some()));
+    r.saving = saving(sessions);
+    r.arm_check = arm_check(sessions, false);
+    r.arm_check_without_carried = arm_check(sessions, true);
     r
 }
 
@@ -850,6 +869,218 @@ pub fn arm_rows(sessions: &[SessionPrune], without_carried: bool) -> Vec<ArmRow>
         .collect()
 }
 
+/// The per-token price that a request paid for its prefix. The first stubbed request (`first`) and each cold request (D5):
+/// `cost.cacheWrite` / `cacheWrite`. A warm request: `cost.cacheRead` / `cacheRead`. 0 when the token count is 0.
+pub fn price_per_token(u: &Usage, first: bool) -> f64 {
+    let (cost, tokens) = if first || is_cold(u) {
+        (u.cost_cache_write, u.cache_write)
+    } else {
+        (u.cost_cache_read, u.cache_read)
+    };
+    if tokens > 0.0 {
+        cost / tokens
+    } else {
+        0.0
+    }
+}
+
+/// The measured saving of the applied prunes (eng R1, oracle O12, O13, decision D4).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Saving {
+    /// For each applied record: Σ of its item characters / `charsPerToken`, times Σ of the per-token prefix prices of the
+    /// prune request (the first stubbed request) and of the later requests of the window that descend from it.
+    pub gross: f64,
+    /// `C_applied` of D4: for the first re-use event of each applied item, its result characters / `charsPerToken`, times
+    /// Σ of the per-token prefix prices of the later requests of the window that descend from the event request.
+    pub reuse_cost: f64,
+    /// D4: `C_applied × max(0, (a − s) / a)`, with `a` and `s` the re-use shares of the applied and the shadow items. 0 when
+    /// `a` is 0. Without shadow items, `s` is 0.
+    pub extra_reuse_cost: f64,
+    /// The lost-warming cost of the windows whose arm record has `trigger` "off" (oracle O13).
+    pub lost_warming_cost: f64,
+    /// gross − extra re-use cost − lost-warming cost.
+    pub net: f64,
+    /// The request cost of the windows with an arm record.
+    pub request_cost: f64,
+    /// net / request cost. None when the request cost is 0.
+    pub share: Option<f64>,
+}
+
+/// Σ of the per-token prefix prices of the good requests of the window `w` that descend from `anchor`, in file order. With
+/// `first`, the request `anchor` itself has the price of the first stubbed request; else it does not count.
+fn prefix_prices(s: &SessionPrune, w: &Window, anchor: usize, first: bool) -> f64 {
+    w.requests
+        .iter()
+        .filter(|&&q| descends_from(&s.parents, q, anchor))
+        .filter(|&&q| first || q != anchor)
+        .map(|&q| {
+            let u = s.recs[q].usage.as_ref().expect("a request has a usage");
+            price_per_token(u, first && q == anchor)
+        })
+        .sum()
+}
+
+/// Tokens from characters. A `charsPerToken` of 0 or less gives 0 tokens.
+fn tokens(chars: f64, chars_per_token: f64) -> f64 {
+    if chars_per_token > 0.0 {
+        chars / chars_per_token
+    } else {
+        0.0
+    }
+}
+
+/// The measured saving of the sessions (see `Saving`). Without a prune request, the gross saving uses the requests that
+/// descend from the prune record, each at the price of its own state (cold or warm).
+pub fn saving(sessions: &[SessionPrune]) -> Saving {
+    let mut out = Saving::default();
+    for s in sessions {
+        for e in &s.events {
+            let p = s.recs[e.record].prune.as_ref().expect("a prune record");
+            if !p.applied {
+                continue;
+            }
+            let chars: f64 = p.items.iter().map(|i| i.chars).sum();
+            let w = &s.windows[e.window];
+            let prices = match e.request {
+                Some(q) => prefix_prices(s, w, q, true),
+                None => prefix_prices(s, w, e.record, false),
+            };
+            out.gross += tokens(chars, p.chars_per_token) * prices;
+        }
+        for item in reuse_items(s).iter().filter(|i| i.applied) {
+            let Some(event) = &item.event else { continue };
+            let chars = event.result_chars.unwrap_or(0) as f64;
+            let prices = prefix_prices(s, &s.windows[item.window], event.request, false);
+            out.reuse_cost += tokens(chars, item.chars_per_token) * prices;
+        }
+        for (wi, w) in s.windows.iter().enumerate() {
+            let Some(arm) = &w.arm else { continue };
+            out.request_cost += w
+                .requests
+                .iter()
+                .filter_map(|&i| s.recs[i].usage.as_ref())
+                .map(|u| u.cost)
+                .sum::<f64>();
+            if arm.trigger == "off" {
+                out.lost_warming_cost += lost_warming(s, wi).cost;
+            }
+        }
+    }
+    let (applied, shadow) = reuse(sessions);
+    let a = applied.share().unwrap_or(0.0);
+    let b = shadow.share().unwrap_or(0.0);
+    if a > 0.0 {
+        out.extra_reuse_cost = out.reuse_cost * ((a - b) / a).max(0.0);
+    }
+    out.net = out.gross - out.extra_reuse_cost - out.lost_warming_cost;
+    out.share = (out.request_cost != 0.0).then(|| out.net / out.request_cost);
+    out
+}
+
+/// The arm check: the change of the cost per request of the on windows against the off windows, in percent, and its 95%
+/// bootstrap interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ArmCheck {
+    /// (cost per request on / cost per request off − 1) × 100.
+    pub percent: f64,
+    /// The draw 50 of the 2,000 sorted draws.
+    pub lo: f64,
+    /// The draw 1,949 of the 2,000 sorted draws.
+    pub hi: f64,
+}
+
+/// The splitmix64 generator.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// The cost per request of windows (request cost, requests). None without requests.
+fn cost_per_request<'a>(windows: impl Iterator<Item = &'a (f64, usize)>) -> Option<f64> {
+    let (cost, requests) = windows.fold((0.0, 0_usize), |(c, n), w| (c + w.0, n + w.1));
+    (requests > 0).then(|| cost / requests as f64)
+}
+
+/// The percent of the cost per request of the on windows against the off windows. None when a value does not exist or the
+/// off value is 0.
+fn percent(on: Option<f64>, off: Option<f64>) -> Option<f64> {
+    let (on, off) = (on?, off?);
+    (off != 0.0).then(|| (on / off - 1.0) * 100.0)
+}
+
+/// The arm check of windows (request cost, requests). Each draw resamples the on windows and then the off windows, with
+/// replacement and the same counts (index `next_u64() % n`), and gives the percent of the pooled samples. splitmix64 with the
+/// seed 20261207, 2,000 draws, sorted: `lo = draws[50]`, `hi = draws[1949]`. None without on windows or off windows, or when
+/// the off windows have no cost. A draw without a value (off cost 0) does not count; with fewer than 2,000 draws, the
+/// interval uses the same shares of the sorted draws.
+pub fn bootstrap(on: &[(f64, usize)], off: &[(f64, usize)]) -> Option<ArmCheck> {
+    if on.is_empty() || off.is_empty() {
+        return None;
+    }
+    let percent_all = percent(cost_per_request(on.iter()), cost_per_request(off.iter()))?;
+    let mut rng = SplitMix64(SEED);
+    let mut draws: Vec<f64> = Vec::with_capacity(DRAWS);
+    for _ in 0..DRAWS {
+        let mut sample = |windows: &[(f64, usize)]| {
+            let n = windows.len() as u64;
+            let picks: Vec<&(f64, usize)> = (0..n)
+                .map(|_| &windows[(rng.next_u64() % n) as usize])
+                .collect();
+            cost_per_request(picks.into_iter())
+        };
+        let on_value = sample(on);
+        let off_value = sample(off);
+        if let Some(p) = percent(on_value, off_value) {
+            draws.push(p);
+        }
+    }
+    if draws.is_empty() {
+        return None;
+    }
+    draws.sort_by(f64::total_cmp);
+    let at = |i: usize| draws[i * draws.len() / DRAWS];
+    Some(ArmCheck {
+        percent: percent_all,
+        lo: at(50),
+        hi: at(1_949),
+    })
+}
+
+/// The arm check of the test-mode windows of the sessions (see `bootstrap`). With `without_carried`, the check does not use
+/// the windows that start with carried stubs (oracle O11).
+pub fn arm_check(sessions: &[SessionPrune], without_carried: bool) -> Option<ArmCheck> {
+    let (mut on, mut off) = (Vec::new(), Vec::new());
+    for s in sessions {
+        for (wi, w) in s.windows.iter().enumerate() {
+            if !w.arm.as_ref().is_some_and(|a| a.mode == "test") {
+                continue;
+            }
+            if without_carried && !carried_stubs(s, wi).is_empty() {
+                continue;
+            }
+            let cost: f64 = w
+                .requests
+                .iter()
+                .filter_map(|&i| s.recs[i].usage.as_ref())
+                .map(|u| u.cost)
+                .sum();
+            match arm_name(w) {
+                "on" => on.push((cost, w.requests.len())),
+                "off" => off.push((cost, w.requests.len())),
+                _ => {}
+            }
+        }
+    }
+    bootstrap(&on, &off)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,6 +1142,17 @@ mod tests {
                 ..self
             }
         }
+    }
+
+    #[test]
+    fn splitmix64_gives_the_published_values() {
+        // The first 3 values for the seed 0 (the reference implementation of splitmix64).
+        let mut r = SplitMix64(0);
+        assert_eq!(r.next_u64(), 0xE220_A839_7B1D_CDAF);
+        assert_eq!(r.next_u64(), 0x6E78_9E6A_A1B9_65F4);
+        assert_eq!(r.next_u64(), 0x06C4_5D18_8009_454F);
+        // The first value for the seed of the report (an independent Python implementation).
+        assert_eq!(SplitMix64(SEED).next_u64(), 5_136_735_609_204_658_477);
     }
 
     #[test]

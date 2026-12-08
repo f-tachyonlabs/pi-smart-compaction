@@ -1,0 +1,22 @@
+Prune report: 1 sessions, 3 windows (on 2, off 1, none 0).
+
+Arm   Windows  Requests  Mean context  Request cost  Warm-ping cost
+on          2         9        27,463         $0.45           $0.01
+off         1         4        30,795         $0.39           $0.00
+none        0         0             -         $0.00           $0.00
+
+Cold requests: post-compaction 2 ($0.34), idle 1 ($0.18), other 1 ($0.15). Idle means more than 330 s since the last request or warm ping.
+Prunes: 1 records, 1 items, 3,000 characters (compaction 1, idle 0). Shadow: 1 records, 1 items.
+Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Re-use: applied 1 of 1 items (100.0%), shadow 1 of 1 items (100.0%).
+Carried stubs: 1 windows start with 1 stubs from earlier windows (from on 1, from off 0).
+
+Arm  Windows  Requests  Cost per request  Mean context  Requests per window  Re-reads per 100  Recalls per 100  Lost warming
+on         2         9             $0.05        27,463                  4.5              0.00            11.11     0 ($0.00)
+off        1         4             $0.10        30,795                  4.0              0.00             0.00     1 ($0.18)
+
+Saving: gross $0.01, re-use cost $0.00, extra re-use $0.00, lost warming with trigger off $0.00, net $0.01 (1.3% of the request cost of the windows with an arm record).
+Arm check: on -48.9% vs off, 95% interval [-54.7%, -41.6%]. Without the windows with carried stubs: an arm has no window.
+
+Extra re-use: not enough data yet (1 of 100 applied, 1 of 50 shadow items).
+Measured saving: not enough data yet (1 of 100 applied items).

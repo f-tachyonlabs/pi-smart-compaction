@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pi_compaction_measure::output::{prune_json, prune_text};
+use pi_compaction_measure::output::{prune_json, prune_text, verdicts};
 use pi_compaction_measure::prune::{
-    arm_rows, carried_stubs, lost_warming, report, reuse, reuse_items, windows, Carried,
-    LostWarming, Reuse, SessionPrune, Window,
+    arm_check, arm_rows, bootstrap, carried_stubs, lost_warming, price_per_token, report, reuse,
+    reuse_items, saving, windows, ArmCheck, Carried, LostWarming, Reuse, Saving, SessionPrune,
+    Window,
 };
 use pi_compaction_measure::reader::{
     read_session, ArmRec, CompactionRec, EditRec, PruneItemRec, PruneRec, Rec, ToolCall,
@@ -884,7 +885,7 @@ Arm  Windows  Requests  Cost per request  Mean context  Requests per window  Re-
 on         2         9             $0.05        27,463                  4.5              0.00            11.11     0 ($0.00)
 off        1         4             $0.10        30,795                  4.0              0.00             0.00     1 ($0.18)
 ";
-    assert!(text.ends_with(expected), "{text}");
+    assert!(text.contains(expected), "{text}");
     // Without items and without test-mode windows: "-" for the values that do not exist.
     let empty = prune_text(&report(&[]));
     assert!(
@@ -903,4 +904,297 @@ off        1         4             $0.10        30,795                  4.0     
     assert_eq!(json["arms"][0]["arm"], "on");
     assert_eq!(json["arms"][1]["requests"], 4);
     assert_eq!(json["arms"][1]["reReadsPer100"], 0);
+}
+
+// Task 10: measured saving, arm check, verdict lines, JSON.
+
+/// The 3,000 characters of the applied item t1 at 2.2 characters per token.
+const T1_TOKENS: f64 = 3_000.0 / 2.2;
+
+#[test]
+fn saving_the_fixture_values() {
+    let s = fixture_report().saving;
+    assert_eq!(saving(&[session(recs())]), s);
+    // Prune record p1, prune request a4. a4 and its later descendants in window C1: a4, a5, a6, a8.
+    // a4 (the first stubbed request): cacheWrite cost / cacheWrite = 0.16875 / 27,000 = 0.00000625.
+    // a5 (warm): cacheRead cost / cacheRead = 0.015 / 30,000 = 0.0000005.
+    // a6 (warm): 0.01505 / 30,100 = 0.0000005. a8 (warm): 0.01505 / 30,100 = 0.0000005.
+    // gross = 3,000 / 2.2 × (0.00000625 + 3 × 0.0000005) = 1,363.64 × 0.00000775 = 0.01056818...
+    close(
+        s.gross,
+        T1_TOKENS * (0.168_75 / 27_000.0 + 0.015 / 30_000.0 + 2.0 * 0.015_05 / 30_100.0),
+    );
+    close(s.gross, 0.010_568_181_818_181_818);
+    // C_applied: the first re-use of t1 is the recall of a5 with the 3,000-character result t5. The later requests on the
+    // same descent are a6 and a8 (warm): 3,000 / 2.2 × (0.0000005 + 0.0000005) = 0.00136364.
+    close(s.reuse_cost, T1_TOKENS * (2.0 * 0.015_05 / 30_100.0));
+    // The re-use shares: applied a = 1 of 1, shadow s = 1 of 1. extra = C_applied × max(0, (1 − 1) / 1) = 0.
+    close(s.extra_reuse_cost, 0.0);
+    // All arm records have trigger "on": no lost-warming term.
+    close(s.lost_warming_cost, 0.0);
+    // net = gross − extra − lost warming = 0.01056818.
+    close(s.net, 0.010_568_181_818_181_818);
+    // The request cost of the windows with an arm record (all 3): 0.4510125 + 0.392135 = 0.8431475.
+    // share = 0.01056818 / 0.8431475 = 0.012534 (1.3%).
+    close(s.share.unwrap(), 0.010_568_181_818_181_818 / 0.843_147_5);
+
+    // Without the bash re-run of a10, the shadow share s is 0 of 1: extra = C_applied × (1 − 0) / 1.
+    let mut recs = recs();
+    for rec in recs.iter_mut().filter(|r| r.id.as_deref() == Some("a10")) {
+        rec.tool_calls[0].command = Some("ls".to_owned());
+    }
+    let s = report(&[session(recs)]).saving;
+    close(s.extra_reuse_cost, T1_TOKENS * (2.0 * 0.015_05 / 30_100.0));
+    close(s.net, s.gross - s.extra_reuse_cost);
+}
+
+#[test]
+fn saving_the_first_stubbed_request_uses_the_cache_write_price() {
+    // Oracle O12. The prune request q is warm (cache write 1 of 100), but it is the first request with the stub.
+    let recs = vec![
+        ask("a", None, 0.0, 90.0, vec![read_call("c1", "src/x.ts")]),
+        result("t", "a", "c1", 3_000),
+        compaction_at("K", "t", "a"),
+        ask("q", Some("K"), 10.0, 1.0, vec![]),
+        prune_of("p", "q", true, &[("t", "c1", "read")]),
+    ];
+    let s = report(&[session(recs.clone())]).saving;
+    // gross = 3,000 / 2.2 × (cacheWrite cost 0.001 / cacheWrite 1) = 1.36363636.
+    close(s.gross, T1_TOKENS * 0.001);
+    let q = recs[3].usage.as_ref().unwrap();
+    close(price_per_token(q, true), 0.001);
+    // As a later request, q is warm: the cache-read price (cacheRead cost 0 / cacheRead 99).
+    close(price_per_token(q, false), 0.0);
+    // A cold later request uses the cache-write price.
+    let a = recs[0].usage.as_ref().unwrap();
+    close(price_per_token(a, false), 0.09 / 90.0);
+    // A token count of 0 gives the price 0.
+    assert_eq!(price_per_token(&Usage::default(), true), 0.0);
+    assert_eq!(price_per_token(&Usage::default(), false), 0.0);
+}
+
+#[test]
+fn saving_the_lost_warming_term_only_with_trigger_off() {
+    // Oracle O13. With trigger "off" in the arm record of C2 (the window with the 600 s gap), the cost of the gap counts.
+    let with_trigger = |ids: &[&str]| {
+        let mut recs = recs();
+        for rec in recs.iter_mut() {
+            if ids.contains(&rec.id.as_deref().unwrap_or("")) {
+                rec.arm.as_mut().unwrap().trigger = "off".to_owned();
+            }
+        }
+        report(&[session(recs)]).saving
+    };
+    let s = with_trigger(&["arm2"]);
+    close(s.lost_warming_cost, 0.178_25);
+    // net = 0.01056818 − 0 − 0.17825 = −0.16768182.
+    close(s.net, 0.010_568_181_818_181_818 - 0.178_25);
+    // Trigger "off" only in C1 and root: these windows have no lost warming.
+    close(with_trigger(&["arm0", "arm1"]).lost_warming_cost, 0.0);
+    close(with_trigger(&[]).lost_warming_cost, 0.0);
+}
+
+#[test]
+fn arm_check_the_same_seed_gives_the_same_interval_and_no_effect_gives_an_interval_around_0() {
+    // 200 windows from one distribution (a fixed linear congruential sequence), 100 on and 100 off.
+    let mut x: u64 = 1;
+    let mut next = || {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let all: Vec<(f64, usize)> = (0..200)
+        .map(|_| {
+            let requests = 1 + (next() * 20.0) as usize;
+            (requests as f64 * (0.03 + 0.04 * next()), requests)
+        })
+        .collect();
+    let (on, off): (Vec<_>, Vec<_>) = all.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    let on: Vec<(f64, usize)> = on.into_iter().map(|(_, w)| *w).collect();
+    let off: Vec<(f64, usize)> = off.into_iter().map(|(_, w)| *w).collect();
+    let a = bootstrap(&on, &off).unwrap();
+    assert_eq!(bootstrap(&on, &off).unwrap(), a);
+    assert!(a.lo < 0.0 && 0.0 < a.hi, "{a:?}");
+    assert!(a.lo < a.percent && a.percent < a.hi, "{a:?}");
+    // No off window: no check.
+    assert_eq!(bootstrap(&on, &[]), None);
+    // A small case, with the values of an independent Python implementation of the same bootstrap (seed 20261207, the
+    // on draw before the off draw, index next_u64() % n, sorted, draws[50] and draws[1949]).
+    let small = bootstrap(
+        &[(0.5, 10), (0.9, 12), (0.2, 5), (1.1, 20)],
+        &[(0.7, 10), (0.3, 8), (1.0, 15)],
+    )
+    .unwrap();
+    // percent = (2.7 / 47) / (2.0 / 33) − 1 = −5.2128%.
+    close(small.percent, -5.212_765_957_446_797);
+    close(small.lo, -27.399_999_999_999_99);
+    close(small.hi, 45.312_5);
+
+    // The fixture: on = root (0.2219675, 5 requests) and C1 (0.229045, 4); off = C2 (0.392135, 4).
+    // percent = (0.4510125 / 9) / (0.392135 / 4) − 1 = −48.88%. The draws of the on windows give 3 values:
+    // root twice −54.7%, one of each −48.9%, C1 twice −41.6%. Each has about 500 of the 2,000 draws.
+    let r = fixture_report();
+    let c = r.arm_check.unwrap();
+    close(
+        c.percent,
+        ((0.451_012_5 / 9.0) / (0.392_135 / 4.0) - 1.0) * 100.0,
+    );
+    close(c.lo, ((0.443_935 / 10.0) / (0.392_135 / 4.0) - 1.0) * 100.0);
+    close(c.hi, ((0.458_09 / 8.0) / (0.392_135 / 4.0) - 1.0) * 100.0);
+    // Without the windows with carried stubs, C2 is out, and the off arm has no window.
+    assert_eq!(r.arm_check_without_carried, None);
+    assert_eq!(arm_check(&[session(recs())], true), None);
+    assert_eq!(arm_check(&[session(recs())], false), Some(c));
+    let none: Option<ArmCheck> = arm_check(&[], false);
+    assert_eq!(none, None);
+}
+
+fn reuse_of(items: usize, reused: usize) -> Reuse {
+    Reuse { items, reused }
+}
+
+fn saving_of(net: f64) -> Saving {
+    Saving {
+        net,
+        share: Some(net / 100.0),
+        ..Saving::default()
+    }
+}
+
+#[test]
+fn verdicts_below_above_and_not_enough_data() {
+    let check = ArmCheck {
+        percent: 3.2,
+        lo: -1.04,
+        hi: 7.5,
+    };
+    let (reuse, cost) = verdicts(
+        &reuse_of(100, 20),
+        &reuse_of(50, 5),
+        &saving_of(12.345),
+        Some(&check),
+    );
+    assert_eq!(
+        reuse,
+        "Extra re-use: 10.0 points (100 applied items, 50 shadow items) - below the 15-point stop rule."
+    );
+    assert_eq!(
+        cost,
+        "Measured saving: $12.35 (12.3% of request cost) after re-use - above 0. Arm check: on +3.2% vs off, 95% interval [-1.0%, +7.5%]."
+    );
+    let (reuse, _) = verdicts(&reuse_of(100, 30), &reuse_of(50, 5), &saving_of(1.0), None);
+    assert_eq!(
+        reuse,
+        "Extra re-use: 20.0 points (100 applied items, 50 shadow items) - above the 15-point stop rule."
+    );
+    // Exactly 15 points is not above the stop rule.
+    let (reuse, _) = verdicts(&reuse_of(100, 25), &reuse_of(50, 5), &saving_of(1.0), None);
+    assert!(
+        reuse.ends_with(
+            "15.0 points (100 applied items, 50 shadow items) - below the 15-point stop rule."
+        ),
+        "{reuse}"
+    );
+    let (reuse, cost) = verdicts(&reuse_of(99, 20), &reuse_of(50, 5), &saving_of(1.0), None);
+    assert_eq!(
+        reuse,
+        "Extra re-use: not enough data yet (99 of 100 applied, 50 of 50 shadow items)."
+    );
+    assert_eq!(
+        cost,
+        "Measured saving: not enough data yet (99 of 100 applied items)."
+    );
+    let (reuse, _) = verdicts(&reuse_of(100, 20), &reuse_of(49, 5), &saving_of(1.0), None);
+    assert_eq!(
+        reuse,
+        "Extra re-use: not enough data yet (100 of 100 applied, 49 of 50 shadow items)."
+    );
+    // Net 0 or less: not above 0. No test-mode off window: no arm check.
+    let (_, cost) = verdicts(&reuse_of(100, 20), &reuse_of(49, 5), &saving_of(0.0), None);
+    assert_eq!(
+        cost,
+        "Measured saving: $0.00 (0.0% of request cost) after re-use - not above 0. Arm check: no test-mode windows."
+    );
+    let (_, cost) = verdicts(
+        &reuse_of(100, 20),
+        &reuse_of(0, 0),
+        &saving_of(-2.5),
+        Some(&check),
+    );
+    assert!(cost.starts_with("Measured saving: $-2.50 (-2.5% of request cost) after re-use - not above 0. Arm check: on +3.2%"), "{cost}");
+
+    // The fixture has arm records: the text ends with the verdict lines.
+    let text = prune_text(&fixture_report());
+    assert!(text.ends_with("\n\nExtra re-use: not enough data yet (1 of 100 applied, 1 of 50 shadow items).\nMeasured saving: not enough data yet (1 of 100 applied items).\n"), "{text}");
+    let json = prune_json(&fixture_report());
+    assert_eq!(json["verdicts"]["extraReuse"], "not enough data");
+    assert_eq!(json["verdicts"]["saving"], "not enough data");
+    // Without arm records: no verdict lines, and the JSON verdicts are null.
+    let recs: Vec<Rec> = recs().into_iter().filter(|r| r.arm.is_none()).collect();
+    let r = report(&[session(recs)]);
+    let text = prune_text(&r);
+    assert!(!text.contains("Extra re-use:"), "{text}");
+    assert!(!text.contains("Measured saving:"), "{text}");
+    assert!(
+        text.contains("\nArm check: no test-mode windows.\n"),
+        "{text}"
+    );
+    assert_eq!(prune_json(&r)["verdicts"], serde_json::Value::Null);
+    assert_eq!(prune_json(&r)["armCheck"], serde_json::Value::Null);
+}
+
+#[test]
+fn cli_prune_on_the_fixture_gives_expected_prune_txt_and_the_json_has_the_same_numbers() {
+    let file = path(&fixture());
+    let out = run(&["--prune", &file]);
+    assert_eq!(out.status.code(), Some(0));
+    let expected = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/expected-prune.txt"),
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+
+    let out = run(&["--prune", "--json", &file]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    for key in [
+        "windows",
+        "coldRequests",
+        "prunes",
+        "shadow",
+        "wrongGuesses",
+        "reuse",
+        "carried",
+        "lostWarming",
+        "arms",
+        "saving",
+        "armCheck",
+        "verdicts",
+    ] {
+        assert!(keys.contains(&key), "{key} in {keys:?}");
+    }
+    // Money has 6 decimals at most.
+    assert_eq!(v["saving"]["gross"], 0.010_568);
+    assert_eq!(v["saving"]["reuseCost"], 0.001_364);
+    assert_eq!(v["saving"]["extraReuseCost"], 0);
+    assert_eq!(v["saving"]["lostWarmingCost"], 0);
+    assert_eq!(v["saving"]["net"], 0.010_568);
+    assert_eq!(v["coldRequests"]["postCompaction"]["cost"], 0.342_095);
+    assert_eq!(v["lostWarming"]["off"]["cost"], 0.178_25);
+    close(
+        v["saving"]["share"].as_f64().unwrap(),
+        0.010_568_181_818_181_818 / 0.843_147_5,
+    );
+    let c = &v["armCheck"];
+    assert_eq!(format!("{:+.1}", c["percent"].as_f64().unwrap()), "-48.9");
+    assert_eq!(format!("{:+.1}", c["lo"].as_f64().unwrap()), "-54.7");
+    assert_eq!(format!("{:+.1}", c["hi"].as_f64().unwrap()), "-41.6");
+    assert_eq!(c["draws"], 2_000);
+    assert_eq!(c["seed"], 20_261_207);
+    assert_eq!(c["withoutCarried"], serde_json::Value::Null);
+    assert_eq!(v["verdicts"]["extraReuse"], "not enough data");
+    assert_eq!(v["verdicts"]["extraReusePoints"], serde_json::Value::Null);
+    assert_eq!(v["verdicts"]["saving"], "not enough data");
+    assert_eq!(v["reuse"]["applied"]["items"], 1);
 }

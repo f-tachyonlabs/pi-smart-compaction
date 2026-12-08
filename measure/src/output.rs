@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 
 use crate::compaction::{CompactionValues, ToolCallValues};
 use crate::groups::{group_of, GroupValues};
-use crate::prune::{CauseCount, LostWarming, PruneReport, Reuse, IDLE_SECONDS};
+use crate::prune::{
+    ArmCheck, CauseCount, LostWarming, PruneReport, Reuse, Saving, DRAWS, IDLE_SECONDS, SEED,
+};
 use crate::session::SessionValues;
 
 /// The note under the table.
@@ -298,14 +300,138 @@ pub fn prune_text(r: &PruneReport) -> String {
         })
         .collect();
     out.push_str(&columns(&head, rows));
+    out.push('\n');
+    let x = &r.saving;
+    out.push_str(&format!(
+        "Saving: gross {}, re-use cost {}, extra re-use {}, lost warming with trigger off {}, net {} ({}).\n",
+        money(x.gross),
+        money(x.reuse_cost),
+        money(x.extra_reuse_cost),
+        money(x.lost_warming_cost),
+        money(x.net),
+        x.share.map_or("no windows with an arm record".to_owned(), |s| {
+            format!("{:.1}% of the request cost of the windows with an arm record", s * 100.0)
+        }),
+    ));
+    match &r.arm_check {
+        None => out.push_str(&format!("{NO_ARM_CHECK}\n")),
+        Some(c) => out.push_str(&format!(
+            "{} Without the windows with carried stubs: {}\n",
+            arm_check_text(c),
+            r.arm_check_without_carried
+                .as_ref()
+                .map_or("an arm has no window.".to_owned(), |c| {
+                    arm_check_text(c)["Arm check: ".len()..].to_owned()
+                }),
+        )),
+    }
+    if r.arm_records {
+        let (reuse, saving) = verdicts(
+            &r.reuse_applied,
+            &r.reuse_shadow,
+            &r.saving,
+            r.arm_check.as_ref(),
+        );
+        out.push_str(&format!("\n{reuse}\n{saving}\n"));
+    }
     out
 }
 
-/// The JSON object of the prune report, with the same values as the text.
+/// The arm check part of the saving verdict when no check exists.
+const NO_ARM_CHECK: &str = "Arm check: no test-mode windows.";
+/// The applied items that the verdict lines need (spec 7.3).
+const MIN_APPLIED: usize = 100;
+/// The shadow items that the extra re-use verdict needs (oracle O15).
+const MIN_SHADOW: usize = 50;
+/// The stop rule: the extra re-use in percentage points.
+const STOP_POINTS: i128 = 15;
+
+/// A percent with a sign and 1 decimal, for example "+3.2%".
+fn signed(value: f64) -> String {
+    format!("{value:+.1}%")
+}
+
+/// "Arm check: on <±x.x>% vs off, 95% interval [<lo>%, <hi>%]."
+fn arm_check_text(c: &ArmCheck) -> String {
+    format!(
+        "Arm check: on {} vs off, 95% interval [{}, {}].",
+        signed(c.percent),
+        signed(c.lo),
+        signed(c.hi)
+    )
+}
+
+/// The extra re-use in percentage points, and true when it is above the 15-point stop rule. The comparison uses whole
+/// numbers, so exactly 15 points is not above the rule. None below 100 applied or below 50 shadow items.
+fn extra_reuse(applied: &Reuse, shadow: &Reuse) -> Option<(f64, bool)> {
+    if applied.items < MIN_APPLIED || shadow.items < MIN_SHADOW {
+        return None;
+    }
+    let (n, m) = (applied.items as i128, shadow.items as i128);
+    // (reused_a / n − reused_s / m) × 100 = (reused_a × m − reused_s × n) × 100 / (n × m).
+    let diff = applied.reused as i128 * m - shadow.reused as i128 * n;
+    let points = diff as f64 * 100.0 / (n * m) as f64;
+    Some((points, diff * 100 > STOP_POINTS * n * m))
+}
+
+/// The two verdict lines of spec 6.9 and 7.3: the extra re-use against the stop rule, and the measured saving with the arm
+/// check.
+pub fn verdicts(
+    applied: &Reuse,
+    shadow: &Reuse,
+    saving: &Saving,
+    check: Option<&ArmCheck>,
+) -> (String, String) {
+    let reuse = match extra_reuse(applied, shadow) {
+        Some((points, above)) => format!(
+            "Extra re-use: {points:.1} points ({} applied items, {} shadow items) - {} the 15-point stop rule.",
+            thousands(applied.items as u64),
+            thousands(shadow.items as u64),
+            if above { "above" } else { "below" },
+        ),
+        None => format!(
+            "Extra re-use: not enough data yet ({} of 100 applied, {} of 50 shadow items).",
+            thousands(applied.items as u64),
+            thousands(shadow.items as u64),
+        ),
+    };
+    let cost = if applied.items < MIN_APPLIED {
+        format!(
+            "Measured saving: not enough data yet ({} of 100 applied items).",
+            thousands(applied.items as u64)
+        )
+    } else {
+        format!(
+            "Measured saving: {} ({:.1}% of request cost) after re-use - {}. {}",
+            money(saving.net),
+            saving.share.unwrap_or(0.0) * 100.0,
+            if saving.net > 0.0 {
+                "above 0"
+            } else {
+                "not above 0"
+            },
+            check.map_or(NO_ARM_CHECK.to_owned(), arm_check_text),
+        )
+    };
+    (reuse, cost)
+}
+
+/// A cost for the JSON output: rounded to 6 decimals (a millionth of a dollar), a whole number without a fraction.
+fn cost(value: f64) -> Value {
+    number((value * 1e6).round() / 1e6)
+}
+
+/// The JSON object of an arm check.
+fn arm_check_json(c: &ArmCheck) -> Value {
+    json!({ "percent": c.percent, "lo": c.lo, "hi": c.hi })
+}
+
+/// The JSON object of the prune report, with the same values as the text. Costs have 6 decimals at most; shares,
+/// percentages and means are not rounded.
 pub fn prune_json(r: &PruneReport) -> Value {
-    let cause = |c: &CauseCount| json!({ "count": c.count, "cost": c.cost });
+    let cause = |c: &CauseCount| json!({ "count": c.count, "cost": cost(c.cost) });
     let reuse = |x: &Reuse| json!({ "items": x.items, "reused": x.reused, "share": x.share() });
-    let lost = |x: &LostWarming| json!({ "gaps": x.gaps, "cost": x.cost });
+    let lost = |x: &LostWarming| json!({ "gaps": x.gaps, "cost": cost(x.cost) });
     let arm = |name: &str| r.arms.iter().find(|x| x.arm == name);
     let count = |arm: &str| {
         r.rows
@@ -325,8 +451,8 @@ pub fn prune_json(r: &PruneReport) -> Value {
                 "windows": x.windows,
                 "requests": x.requests,
                 "meanContext": x.mean_context,
-                "requestCost": x.request_cost,
-                "warmPingCost": x.warm_cost,
+                "requestCost": cost(x.request_cost),
+                "warmPingCost": cost(x.warm_cost),
             })).collect::<Vec<_>>(),
         },
         "coldRequests": {
@@ -359,12 +485,46 @@ pub fn prune_json(r: &PruneReport) -> Value {
             "arm": x.arm,
             "windows": x.windows,
             "requests": x.requests,
-            "costPerRequest": x.cost_per_request,
+            "costPerRequest": x.cost_per_request.map(cost),
             "meanContext": x.mean_context,
             "requestsPerWindow": x.requests_per_window,
             "reReadsPer100": x.rereads_per_100.map(number),
             "recallsPer100": x.recalls_per_100.map(number),
             "lostWarming": lost(&x.lost_warming),
         })).collect::<Vec<_>>(),
+        "saving": {
+            "gross": cost(r.saving.gross),
+            "reuseCost": cost(r.saving.reuse_cost),
+            "extraReuseCost": cost(r.saving.extra_reuse_cost),
+            "lostWarmingCost": cost(r.saving.lost_warming_cost),
+            "net": cost(r.saving.net),
+            "requestCost": cost(r.saving.request_cost),
+            "share": r.saving.share,
+        },
+        "armCheck": r.arm_check.as_ref().map(|c| {
+            let mut v = arm_check_json(c);
+            v["draws"] = json!(DRAWS);
+            v["seed"] = json!(SEED);
+            v["withoutCarried"] = r.arm_check_without_carried.as_ref().map_or(Value::Null, arm_check_json);
+            v
+        }),
+        "verdicts": r.arm_records.then(|| {
+            let extra = extra_reuse(&r.reuse_applied, &r.reuse_shadow);
+            json!({
+                "extraReuse": match extra {
+                    None => "not enough data",
+                    Some((_, true)) => "above",
+                    Some((_, false)) => "below",
+                },
+                "extraReusePoints": extra.map(|(p, _)| p),
+                "saving": if r.reuse_applied.items < MIN_APPLIED {
+                    "not enough data"
+                } else if r.saving.net > 0.0 {
+                    "above 0"
+                } else {
+                    "not above 0"
+                },
+            })
+        }),
     })
 }
