@@ -12,7 +12,7 @@ Each entry starts with "What changes for you": the steps that you must do after 
   pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
   ```
 
-- Nothing else changes until you set the new `prune` switch. Its default is `off`. With `prune` off, a session without a prune sends the same requests as with 0.1.3. You do not need to run `apply` again: the policy did not change.
+- Only the status changes until you set the new `prune` switch. Its default is `off`. With `prune` off, a session without a prune sends the same requests as with 0.1.3. You do not need to run `apply` again: the policy did not change.
 - To turn the prune on, add `"prune": "on"` (or `"prune": "test"`) to `<agent dir>/smart-compaction.json`, or set `PI_SMART_COMPACTION_PRUNE=on`. Then run `/reload`, and run `/smart-compaction`. See "Prune old tool output (off by default)" in the README.
 - The status of `/smart-compaction` has one more line: `Prune: off.` (or the prune mode and the counts of this session).
 - If you go back to 0.1.x after a prune, the placeholders stay in the sessions, but `recall_output` is not available. The model then cannot get the pruned output back. It can run the tool call again.

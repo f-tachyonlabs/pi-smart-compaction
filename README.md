@@ -144,14 +144,14 @@ A key that is not valid gives one warning (`SC_POLICY_FILE`), and the package va
 
 ## Prune old tool output (off by default)
 
-Old tool output fills a large part of a long context. The `prune` switch removes old, large tool results from the context. Each removed result gets a short placeholder. The model can get the full output back with the `recall_output` tool. The session file keeps the full output.
+In the sessions of one user, tool output was about half of each request, and most large outputs were not used again. The `prune` switch removes old, large tool results from the context. Each removed result gets a short placeholder. The model can get the full output back with the `recall_output` tool. The session file keeps the full output.
 
 The package prunes only at a cold point. A cold point is a request that must write the full prompt cache again:
 
 - The first request after a compaction. This includes pi's threshold compaction, `/compact`, `compact_context`, and the recovery after an overflow.
 - A request after an idle gap that is longer than the cache lifetime of the model plus `pruneIdleMarginSeconds`. This rule applies only when the context already has a compaction summary or a custom message (for example, a context note). A model without a cache lifetime gets only the first rule.
 
-The cost rule: at a cold point, the request writes the full cache anyway, so the prune adds no cache write.
+The cost rule: at a cold point, the request writes the full cache also without a prune, so the prune adds no cache write.
 
 A tool result is pruned when all of these are true:
 
@@ -259,9 +259,10 @@ Measured saving: not enough data yet (1 of 100 applied items).
 The last two lines are the verdict lines:
 
 - `Extra re-use` is the re-use share of the pruned items minus the re-use share of the items that the `off` windows recorded, in percentage points. A re-use is a `recall_output` call, a `bash` call with the same command, or a `read` of the same path. The line needs 100 pruned items and 50 recorded items.
-- `Measured saving` is the cost that the prunes saved, minus the cost of the extra re-use. The line needs 100 pruned items.
+- `Measured saving` is the cost that the prunes saved, minus the cost of the extra re-use, minus the cost of the lost cache warming in the windows with `trigger` off. The line needs 100 pruned items.
 - If the extra re-use is above 15 points, set `prune` to `off`.
-- If the measured saving is above 0, and the extra re-use is 15 points or less, set `prune` to `on`.
+- If the arm check interval is fully above 0 (`on` costs more), do not set `prune` to `on`. Examine the numbers before you decide.
+- If the measured saving is above 0, the extra re-use is 15 points or less, and the arm check interval is not fully above 0, set `prune` to `on`.
 - In all other cases, examine the numbers before you decide.
 
 [docs/measure.md](docs/measure.md#prune-report) gives each line of the report, the formulas, and the JSON keys.
