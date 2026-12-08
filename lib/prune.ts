@@ -1,11 +1,14 @@
 // The prune of old tool output at cold-cache points.
 // The pure part selects the tool results, makes the stub text, gives the arm of a window, and reads the facts of a branch.
 // The pure part does not change a session and does not register handlers.
-// It also holds the recall_output tool, which gives the original output of a stub again.
+// It also holds the recall_output tool, which gives the original output of a stub again,
+// and the runtime: the handlers that put the stubs into the requests and write the records and the edits.
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CODES, scText } from "./codes.ts";
 import type { PruneRules } from "./policy.ts";
 import type { ExtensionState } from "./shared.ts";
+import { errorText } from "./summary.ts";
 
 /** The customType of the prune record. */
 export const PRUNE_TYPE = "smart-compaction:prune";
@@ -335,4 +338,264 @@ export function registerRecallWhenPruned(pi: any, state: ExtensionState): void {
 	};
 	pi.on("session_start", check);
 	pi.on("session_tree", check);
+}
+
+/** The options of the prune runtime. */
+export interface PruneOptions {
+	/** "on": each window gets the prune. "test": the arm of each window (armOf) selects the prune or only a record. */
+	mode: "test" | "on";
+	rules: PruneRules;
+	state: ExtensionState;
+	/** The package version for the records. */
+	version: string;
+	/** The trigger switch, for the arm record. */
+	trigger: "on" | "off";
+	/** The package folder, for the stack frames of a warning. */
+	pkgDir: string;
+	/** Show a warning one time in each session. The key names the warning. */
+	warnOnce: (ctx: any, key: string, text: string) => void;
+	/** The clock in ms. The default is Date.now. */
+	now?: () => number;
+	/** pi-ai getPromptCacheTtlMs. Without it, cacheTtlMs uses the local rule. */
+	getPromptCacheTtlMs?: (model: any, options: undefined) => number | undefined;
+	/** The environment for the local cache lifetime rule. The default is process.env. */
+	env?: Record<string, string | undefined>;
+}
+
+/** The selection of a cold point that has no durable record yet. applied is false for a shadow selection (test mode, arm "off"). */
+interface Pending {
+	applied: boolean;
+	trigger: "compaction" | "idle";
+	idleSeconds: number | null;
+	arm: "on" | "off";
+	items: PruneItem[];
+}
+
+/** The applied prune whose info line shows when its edits are on the branch. */
+interface LineDue {
+	firstId: string;
+	items: number;
+	chars: number;
+	trigger: "compaction" | "idle";
+	idleSeconds: number | null;
+}
+
+/** The object that registerPruneEarly gives and registerPruneLate takes. Its fields are internal to this module. */
+export interface PruneRuntime {
+	/** @internal The turn_end handler. */
+	readonly turnEnd: (event: any, ctx: any) => unknown;
+}
+
+/**
+ * Register the prune handlers that must come before the trigger handlers (design 6.2, 6.5, 6.6, 6.8):
+ * context_with_system, before_provider_request, session_start, session_tree, session_compact, model_select and
+ * agent_settled. Also register recall_output, so that the tool list stays the same for the whole session.
+ * The runtime state has one owner: this function. Each handler catches its errors: an error gives no change and
+ * the SC_PRUNE_FAILED warning.
+ */
+export function registerPruneEarly(pi: any, options: PruneOptions): PruneRuntime {
+	const { mode, rules, state, version, trigger, pkgDir, warnOnce } = options;
+	const now = options.now ?? Date.now;
+	let pending: Pending | undefined;
+	let postCompaction = false;
+	let windowKey: string | undefined;
+	let armRecorded = false;
+	let lastTouchMs: number | undefined;
+	/** True after the trigger proposed a compaction: the next request reads the branch facts again. */
+	let compactionProposed = false;
+	let lineDue: LineDue | undefined;
+	/** True when the facts of the current window are known (from session_start, session_tree or a read on demand). */
+	let factsRead = false;
+
+	const counts = () => (state.prune ??= { coldPoints: 0, items: 0, chars: 0, recalls: 0 });
+	const sessionIdOf = (ctx: any) => String(ctx.sessionManager.getSessionId());
+	const armFor = (ctx: any): "on" | "off" => (mode === "on" ? "on" : armOf(sessionIdOf(ctx), windowKey ?? sessionIdOf(ctx)));
+
+	/** Set the facts from the active branch. keepTouch keeps a later last touch of this process. */
+	const readFacts = (ctx: any, keepTouch: boolean) => {
+		const facts = branchFacts(ctx.sessionManager.getBranch(), sessionIdOf(ctx));
+		postCompaction = facts.postCompaction;
+		windowKey = facts.windowKey;
+		armRecorded = facts.armRecorded;
+		const touches = [facts.lastTouchMs, keepTouch ? lastTouchMs : undefined].filter((time): time is number => time !== undefined);
+		lastTouchMs = touches.length > 0 ? Math.max(...touches) : undefined;
+		factsRead = true;
+	};
+	const ensureFacts = (ctx: any) => {
+		if (!factsRead) readFacts(ctx, true);
+	};
+
+	/** Run body. On an error: no change from body, and the SC_PRUNE_FAILED warning. */
+	const guarded = <T>(ctx: any, body: () => T): T | undefined => {
+		try {
+			return body();
+		} catch (err) {
+			const frames = packageFrames(err, pkgDir);
+			const where = frames.length > 0 ? ` (at ${frames.join(", ")})` : "";
+			warnOnce(ctx, "prune", scText("SC_PRUNE_FAILED", `a prune failed: ${errorText(err)}${where}.`, CODES.SC_PRUNE_FAILED.fix));
+			return undefined;
+		}
+	};
+
+	/** If an applied prune waits for its line: find its edit on the branch, then count it and show the line. */
+	const showLine = (ctx: any) => {
+		if (!lineDue) return;
+		const due = lineDue;
+		lineDue = undefined;
+		const branch = ctx.sessionManager.getBranch() as any[];
+		let found = false;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			if (branch[i]?.type === "context_edit" && branch[i].targetId === due.firstId) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) return;
+		const prune = counts();
+		prune.items += due.items;
+		prune.chars += due.chars;
+		if (ctx.hasUI) ctx.ui.notify(pruneLine(due.items, due.chars, due.trigger, due.idleSeconds), "info");
+	};
+
+	/** The messages with the stubs of an applied pending selection. The other fields and index 0 stay. */
+	const withStubs = (messages: any[], selected: Pending) => {
+		const stubs = new Map(selected.items.map((item) => [item.toolCallId, item.stub]));
+		return {
+			messages: messages.map((message, i) =>
+				i > 0 && message?.role === "toolResult" && stubs.has(message.toolCallId)
+					? { ...message, content: [{ type: "text", text: stubs.get(message.toolCallId) }] }
+					: message,
+			),
+		};
+	};
+
+	const onContext = (event: any, ctx: any) => {
+		showLine(ctx);
+		const messages: any[] = event.messages;
+		// While a selection waits for its turn_end, each request (a retry, or the next prompt after an abort) gets the same stubs.
+		if (pending) return pending.applied ? withStubs(messages, pending) : undefined;
+		if (compactionProposed) {
+			compactionProposed = false;
+			readFacts(ctx, true);
+		}
+		ensureFacts(ctx);
+		let cause: "compaction" | "idle";
+		const time = now();
+		if (postCompaction) cause = "compaction";
+		else if (idleCold(time, lastTouchMs, cacheTtlMs(ctx.model, options.getPromptCacheTtlMs, options.env ?? process.env), rules.pruneIdleMarginSeconds) && hasSyntheticContext(messages))
+			cause = "idle";
+		else return undefined;
+		const arm = armFor(ctx);
+		const items = selectItems(messages, ctx.sessionManager.buildSessionProjection(), rules);
+		// The counts change only after the selection: an error above changes nothing.
+		const prune = counts();
+		prune.coldPoints++;
+		prune.arm = arm;
+		if (items.length === 0) return undefined;
+		const idleSeconds = cause === "idle" ? Math.round((time - (lastTouchMs as number)) / 1000) : null;
+		pending = { applied: arm === "on", trigger: cause, idleSeconds, arm, items };
+		return pending.applied ? withStubs(messages, pending) : undefined;
+	};
+
+	const onTurnEnd = (event: any, ctx: any) => {
+		if (event?.outcome !== "completed") return undefined;
+		ensureFacts(ctx);
+		postCompaction = false;
+		const entries: any[] = Array.isArray(event.entries) ? event.entries : [];
+		if (entries.some((entry) => entry?.type === "compaction")) {
+			// The compaction starts a new window. Its first request is the next cold point (oracle O14).
+			pending = undefined;
+			compactionProposed = true;
+			return undefined;
+		}
+		const drafts: any[] = [];
+		if (!armRecorded) {
+			drafts.push({
+				type: "custom",
+				customType: ARM_TYPE,
+				data: { version, arm: armFor(ctx), mode, trigger, rule: { pruneAfterRequests: rules.pruneAfterRequests, pruneMinChars: rules.pruneMinChars, pruneIdleMarginSeconds: rules.pruneIdleMarginSeconds } },
+			});
+		}
+		const selected = pending;
+		let line: LineDue | undefined;
+		if (selected) {
+			const onBranch = new Set<string>();
+			for (const entry of ctx.sessionManager.getBranch() as any[]) {
+				if (entry?.type === "message" && entry.message?.role === "toolResult" && typeof entry.id === "string") onBranch.add(entry.id);
+			}
+			const items = selected.items.filter((item) => onBranch.has(item.entryId));
+			if (items.length > 0) {
+				drafts.push({
+					type: "custom",
+					customType: PRUNE_TYPE,
+					data: {
+						version,
+						applied: selected.applied,
+						trigger: selected.trigger,
+						idleSeconds: selected.idleSeconds,
+						arm: selected.arm,
+						items: items.map(({ entryId, toolCallId, tool, chars }) => ({ entryId, toolCallId, tool, chars })),
+						charsPerToken: CHARS_PER_TOKEN,
+					},
+				});
+				if (selected.applied) {
+					for (const item of items) drafts.push({ type: "context_edit", targetId: item.entryId, replacement: { content: item.stub } });
+					const chars = items.reduce((sum, item) => sum + item.chars, 0);
+					line = { firstId: items[0].entryId, items: items.length, chars, trigger: selected.trigger, idleSeconds: selected.idleSeconds };
+				}
+			}
+		}
+		// The state changes only after all the drafts are made: an error above changes nothing.
+		if (!armRecorded) armRecorded = true;
+		if (line) lineDue = line;
+		pending = undefined;
+		return drafts.length > 0 ? { entries: [...entries, ...drafts] } : undefined;
+	};
+
+	pi.registerTool(recallTool({ state, pendingIds: () => new Set((pending?.items ?? []).map((item) => item.entryId)) }));
+
+	pi.on("context_with_system", (event: any, ctx: any) => guarded(ctx, () => onContext(event, ctx)));
+	pi.on("before_provider_request", () => {
+		lastTouchMs = now();
+		return undefined;
+	});
+	pi.on("session_start", (_event: any, ctx: any) => {
+		state.prune = { coldPoints: 0, items: 0, chars: 0, recalls: 0 };
+		pending = undefined;
+		lineDue = undefined;
+		compactionProposed = false;
+		factsRead = false;
+		guarded(ctx, () => readFacts(ctx, false));
+	});
+	pi.on("session_tree", (_event: any, ctx: any) => {
+		pending = undefined;
+		lineDue = undefined;
+		compactionProposed = false;
+		factsRead = false;
+		guarded(ctx, () => readFacts(ctx, false));
+	});
+	pi.on("session_compact", (event: any, ctx: any) => {
+		guarded(ctx, () => {
+			const id = event.compactionEntry.id;
+			pending = undefined;
+			compactionProposed = false;
+			postCompaction = true;
+			windowKey = String(id);
+			armRecorded = false;
+			factsRead = true;
+		});
+	});
+	pi.on("model_select", () => {
+		pending = undefined;
+	});
+	pi.on("agent_settled", (_event: any, ctx: any) => {
+		guarded(ctx, () => showLine(ctx));
+	});
+
+	return { turnEnd: (event: any, ctx: any) => guarded(ctx, () => onTurnEnd(event, ctx)) };
+}
+
+/** Register the prune turn_end handler. It must come after the trigger handlers, so that it sees their drafts in event.entries. */
+export function registerPruneLate(pi: any, runtime: PruneRuntime): void {
+	pi.on("turn_end", runtime.turnEnd);
 }

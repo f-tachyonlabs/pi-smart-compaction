@@ -78,6 +78,10 @@ export const CODES = {
 		meaning: "recall_output: no pruned output has this id on this branch.",
 		fix: "Use the id from a placeholder, or run the tool call again.",
 	},
+	SC_PRUNE_FAILED: {
+		meaning: "A prune failed. The request went without a prune.",
+		fix: "No action needed. If it repeats, set PI_SMART_COMPACTION_PRUNE=off and report the error.",
+	},
 } as const satisfies Record<string, { meaning: string; fix: string }>;
 
 export type ScCode = keyof typeof CODES;

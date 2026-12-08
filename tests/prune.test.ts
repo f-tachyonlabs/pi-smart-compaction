@@ -18,11 +18,14 @@ import {
 	pruneLine,
 	recallTool,
 	recallUnknownText,
+	registerPruneEarly,
+	registerPruneLate,
 	registerRecallWhenPruned,
 	selectItems,
 	stubText,
 	textChars,
 } from "../lib/prune.ts";
+import { CODES } from "../lib/codes.ts";
 import { DEFAULT_PRUNE_RULES } from "../lib/policy.ts";
 import { PI_PKG, addRound, fakePi } from "./fakes.ts";
 
@@ -421,5 +424,368 @@ describe("recall_output", () => {
 		await other.emit("session_start", {}, {});
 		await other.emit("session_tree", {}, { sessionManager: { getBranch: () => { throw new Error("x"); } } });
 		expect(other.tools[RECALL_TOOL]).toBeUndefined();
+	});
+});
+
+describe("runtime", () => {
+	const PKG = join(import.meta.dir, "..");
+	const VERSION = "0.2.0";
+	const MODEL = { provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages", contextWindow: 1_000_000, reasoning: true, promptCache: { short: 300, long: 3600 } };
+	/** The time of the final assistant message. */
+	const T = 1_000_000_000;
+	const RULE = { pruneAfterRequests: 5, pruneMinChars: 2200, pruneIdleMarginSeconds: 30 };
+	const newState = (): any => ({ switches: {}, switchSources: {}, policy: {}, pruneRules: DEFAULT_PRUNE_RULES, pruneRuleSources: {} });
+	/** A session manager with some methods changed. The other methods run on the real object. */
+	const wrap = (sm: any, over: Record<string, any>) =>
+		new Proxy(sm, { get: (target, key) => (key in over ? over[key as string] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+	const finalAssistant = (sm: any, timestamp: number) =>
+		sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "done" }], api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5", stopReason: "stop", usage, timestamp });
+
+	interface Setup {
+		rounds?: number;
+		compaction?: boolean;
+		note?: boolean;
+		mode?: "on" | "test";
+		/** In test mode: the arm of the window. The setup selects the first session id s0…s99 with this arm. */
+		arm?: "on" | "off";
+		rules?: any;
+		start?: boolean;
+	}
+	function setup(opts: Setup = {}) {
+		const sm = newSession();
+		for (let i = 1; i <= (opts.rounds ?? 6); i++) addRound(sm, i);
+		finalAssistant(sm, T);
+		const compactionId = (opts.compaction ?? true) ? sm.appendCompaction("summary", sm.getBranch()[0].id, 50_000) : undefined;
+		if (opts.note) sm.appendCustomMessageEntry("smart-compaction:context", "a note", false);
+		const clock = { now: T + 1000 };
+		const notes: Array<[string, string]> = [];
+		const warnings: Array<[string, string]> = [];
+		const warned = new Set<string>();
+		const state = newState();
+		const ctx: any = { sessionManager: sm, model: MODEL, hasUI: true, ui: { notify: (text: string, level: string) => notes.push([text, level]) } };
+		let sessionId: string | undefined;
+		if (opts.arm) {
+			sessionId = Array.from({ length: 100 }, (_, i) => `s${i}`).find((id) => armOf(id, compactionId as string) === opts.arm) as string;
+			ctx.sessionManager = wrap(sm, { getSessionId: () => sessionId });
+		}
+		const pi = fakePi();
+		const runtime = registerPruneEarly(pi, {
+			mode: opts.mode ?? "on",
+			rules: opts.rules ?? DEFAULT_PRUNE_RULES,
+			state,
+			version: VERSION,
+			trigger: "on",
+			pkgDir: PKG,
+			warnOnce: (_ctx: any, key: string, text: string) => {
+				if (warned.has(key)) return;
+				warned.add(key);
+				warnings.push([key, text]);
+			},
+			now: () => clock.now,
+			env: {},
+		});
+		registerPruneLate(pi, runtime);
+		const env = { sm, ctx, pi, state, clock, notes, warnings, compactionId, sessionId, t1: resultEntry(sm, "t1") };
+		return env;
+	}
+	type Env = ReturnType<typeof setup>;
+	const start = (env: Env, ctx = env.ctx) => env.pi.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+	async function request(env: Env, ctx = env.ctx) {
+		const input = structuredClone(messagesOf(env.sm));
+		const messages = structuredClone(input);
+		const result = await env.pi.emit("context_with_system", { type: "context_with_system", messages }, ctx);
+		return { input, result };
+	}
+	const turnEnd = (env: Env, entries: any[] = [], outcome = "completed", ctx = env.ctx) =>
+		env.pi.emit("turn_end", { type: "turn_end", entries, outcome, message: {}, toolResults: [] }, ctx);
+	const settled = (env: Env, ctx = env.ctx) => env.pi.emit("agent_settled", { type: "agent_settled" }, ctx);
+	const stub1 = (env: Env) => stubText("read", "Path: f1.", 4000, env.t1);
+	const armDraft = (arm = "on", mode = "on") => ({ type: "custom", customType: ARM_TYPE, data: { version: VERSION, arm, mode, trigger: "on", rule: RULE } });
+	const item = (sm: any, id: string) => ({ entryId: resultEntry(sm, id), toolCallId: id, tool: "read", chars: 4000 });
+	const pruneDraft = (items: any[], over: Record<string, unknown> = {}) => ({
+		type: "custom",
+		customType: PRUNE_TYPE,
+		data: { version: VERSION, applied: true, trigger: "compaction", idleSeconds: null, arm: "on", items, charsPerToken: 2.2, ...over },
+	});
+	const editDraft = (targetId: string, stub: string) => ({ type: "context_edit", targetId, replacement: { content: stub } });
+	/** Check that result stubs the t1 result and keeps the other messages equal to the input. */
+	function expectStubbed(env: Env, input: any[], result: any) {
+		expect(result?.messages.length).toBe(input.length);
+		expect(result.messages[0]).toEqual(SYSTEM);
+		const at = input.findIndex((message: any) => message.role === "toolResult" && message.toolCallId === "t1");
+		expect(result.messages[at]).toEqual({ ...input[at], content: [{ type: "text", text: stub1(env) }] });
+		result.messages.forEach((message: any, i: number) => {
+			if (i !== at) expect(message).toEqual(input[i]);
+		});
+	}
+	/** Apply the drafts to the session, as pi does after a valid proposal. */
+	function applyDrafts(sm: any, drafts: any[]) {
+		for (const draft of drafts) {
+			if (draft.type === "custom") sm.appendCustomEntry(draft.customType, draft.data);
+			else if (draft.type === "context_edit") sm.appendContextEdit(draft.targetId, draft.replacement);
+		}
+	}
+
+	test("resume after a compaction: the first request is a cold point", async () => {
+		const env = setup();
+		await start(env);
+		const { input, result } = await request(env);
+		expect(input[1].role).toBe("compactionSummary");
+		expectStubbed(env, input, result);
+		expect(env.state.prune).toMatchObject({ coldPoints: 1, arm: "on" });
+	});
+
+	test("the next completed turn_end writes the arm record, the prune record, then the edit", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		finalAssistant(env.sm, T + 2000);
+		const result = await turnEnd(env, []);
+		expect(result).toEqual({ entries: [armDraft(), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+		// The next turn_end has nothing more to write.
+		expect(await turnEnd(env, [])).toBeUndefined();
+	});
+
+	test("a failed request keeps the pending stubs: the retry gets the same string", async () => {
+		const env = setup();
+		await start(env);
+		const first = await request(env);
+		expect(await turnEnd(env, [], "error")).toBeUndefined();
+		const retry = await request(env);
+		expect(retry.result).toEqual(first.result);
+		expectStubbed(env, retry.input, retry.result);
+		expect((await turnEnd(env, []))?.entries.length).toBe(3);
+		expect(await turnEnd(env, [])).toBeUndefined();
+		expect(env.state.prune.coldPoints).toBe(1);
+	});
+
+	test("an aborted cold request keeps its stubs for the next prompt", async () => {
+		const env = setup();
+		await start(env);
+		const first = await request(env);
+		expect(await turnEnd(env, [], "aborted")).toBeUndefined();
+		await settled(env);
+		env.clock.now += 10 * 60_000;
+		const next = await request(env);
+		expect(next.result).toEqual(first.result);
+		expectStubbed(env, next.input, next.result);
+		expect(env.state.prune.coldPoints).toBe(1);
+		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft(), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+	});
+
+	test("a turn_end with a compaction draft: no prune drafts and no arm record", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		const compactionDraft = { type: "compaction", summary: "s", firstKeptEntryId: env.sm.getBranch()[0].id, tokensBefore: 1 };
+		const result = await turnEnd(env, [compactionDraft]);
+		expect(result === undefined || (result.entries.length === 1 && result.entries[0] === compactionDraft)).toBe(true);
+		// pi applies the compaction. The next request reads the branch facts again: a new cold point.
+		env.sm.appendCompaction("summary 2", env.sm.getBranch()[0].id, 50_000);
+		const { input, result: next } = await request(env);
+		expectStubbed(env, input, next);
+		expect(env.state.prune.coldPoints).toBe(2);
+	});
+
+	test("a note draft and the prune drafts are both kept", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		const noteDraft = { type: "custom_message", customType: "smart-compaction:context", content: "note", display: false };
+		expect(await turnEnd(env, [noteDraft])).toEqual({ entries: [noteDraft, armDraft(), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+	});
+
+	test("a target that left the branch is dropped; the others stay", async () => {
+		const env = setup({ rounds: 7 });
+		await start(env);
+		const { result } = await request(env);
+		expect(result.messages.filter((message: any) => isOwnStub(message.content)).length).toBe(2);
+		const t2 = resultEntry(env.sm, "t2");
+		const without = (ids: string[]) => wrap(env.sm, { getBranch: () => env.sm.getBranch().filter((entry: any) => !ids.includes(entry.id)) });
+		const stub2 = stubText("read", "Path: f2.", 4000, t2);
+		expect(await turnEnd(env, [], "completed", { ...env.ctx, sessionManager: without([env.t1]) })).toEqual({
+			entries: [armDraft(), pruneDraft([item(env.sm, "t2")]), editDraft(t2, stub2)],
+		});
+
+		const both = setup({ rounds: 7 });
+		await start(both);
+		await request(both);
+		expect(await turnEnd(both, [], "completed", { ...both.ctx, sessionManager: without([both.t1, resultEntry(both.sm, "t2")]) })).toEqual({
+			entries: [armDraft()],
+		});
+	});
+
+	test("idle: 331 s after the last touch in a context with a note prunes; 329 s does not; no note: no prune", async () => {
+		const idle = setup({ compaction: false, note: true });
+		await start(idle);
+		idle.clock.now = T + 331_000;
+		const { input, result } = await request(idle);
+		expectStubbed(idle, input, result);
+		expect(await turnEnd(idle, [])).toEqual({
+			entries: [armDraft(), pruneDraft([item(idle.sm, "t1")], { trigger: "idle", idleSeconds: 331 }), editDraft(idle.t1, stub1(idle))],
+		});
+
+		const early = setup({ compaction: false, note: true });
+		await start(early);
+		early.clock.now = T + 329_000;
+		expect((await request(early)).result).toBeUndefined();
+		expect(early.state.prune.coldPoints).toBe(0);
+
+		const plain = setup({ compaction: false });
+		await start(plain);
+		plain.clock.now = T + 331_000;
+		expect((await request(plain)).result).toBeUndefined();
+		expect(plain.state.prune.coldPoints).toBe(0);
+	});
+
+	test("a warm ping moves the last touch", async () => {
+		const env = setup({ compaction: false, note: true });
+		await start(env);
+		env.clock.now = T + 200_000;
+		expect(await env.pi.emit("before_provider_request", { type: "before_provider_request", payload: {} }, env.ctx)).toBeUndefined();
+		env.clock.now = T + 331_000;
+		expect((await request(env)).result).toBeUndefined();
+	});
+
+	test("session_compact sets a cold point; session_start, session_tree and model_select clear pending", async () => {
+		const env = setup({ compaction: false });
+		await start(env);
+		expect((await request(env)).result).toBeUndefined();
+		const compactionId = env.sm.appendCompaction("summary", env.sm.getBranch()[0].id, 50_000);
+		const entry = env.sm.getBranch().find((e: any) => e.id === compactionId);
+		await env.pi.emit("session_compact", { type: "session_compact", compactionEntry: entry, fromExtension: false }, env.ctx);
+		const { input, result } = await request(env);
+		expectStubbed(env, input, result);
+		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft(), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+
+		for (const [name, event] of [
+			["session_start", { type: "session_start", reason: "resume" }],
+			["session_tree", { type: "session_tree" }],
+			["model_select", { type: "model_select", model: MODEL, source: "set" }],
+		] as const) {
+			const other = setup();
+			await start(other);
+			expect((await request(other)).result).toBeDefined();
+			await other.pi.emit(name, event, other.ctx);
+			const drafts = (await turnEnd(other, []))?.entries ?? [];
+			expect(drafts.some((draft: any) => draft.customType === PRUNE_TYPE || draft.type === "context_edit")).toBe(false);
+		}
+	});
+
+	test("test mode, an off window: the request does not change and the shadow selection is recorded", async () => {
+		const env = setup({ mode: "test", arm: "off" });
+		await start(env);
+		expect((await request(env)).result).toBeUndefined();
+		expect(env.state.prune).toMatchObject({ coldPoints: 1, arm: "off" });
+		const drafts = await turnEnd(env, []);
+		expect(drafts).toEqual({ entries: [armDraft("off", "test"), pruneDraft([item(env.sm, "t1")], { applied: false, arm: "off" })] });
+		applyDrafts(env.sm, drafts.entries);
+		await settled(env);
+		expect(env.notes).toEqual([]);
+		expect(env.state.prune).toMatchObject({ items: 0, chars: 0 });
+	});
+
+	test("test mode, an on window: stubs as in on mode, arm \"on\", mode \"test\"", async () => {
+		const env = setup({ mode: "test", arm: "on" });
+		await start(env);
+		const { input, result } = await request(env);
+		expectStubbed(env, input, result);
+		expect(await turnEnd(env, [])).toEqual({ entries: [armDraft("on", "test"), pruneDraft([item(env.sm, "t1")]), editDraft(env.t1, stub1(env))] });
+	});
+
+	test("a cold point with no qualifying item: no change and no prune record", async () => {
+		const env = setup({ rules: { ...DEFAULT_PRUNE_RULES, pruneMinChars: 5000 } });
+		await start(env);
+		expect((await request(env)).result).toBeUndefined();
+		expect(env.state.prune.coldPoints).toBe(1);
+		const arm = armDraft();
+		expect(await turnEnd(env, [])).toEqual({ entries: [{ ...arm, data: { ...arm.data, rule: { ...RULE, pruneMinChars: 5000 } } }] });
+	});
+
+	test("the prune line shows after the edits are on the branch", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		applyDrafts(env.sm, (await turnEnd(env, [])).entries);
+		await settled(env);
+		expect(env.notes).toEqual([[pruneLine(1, 4000, "compaction", null), "info"]]);
+		expect(env.state.prune).toMatchObject({ coldPoints: 1, items: 1, chars: 4000 });
+		await settled(env);
+		expect(env.notes.length).toBe(1);
+
+		// A rejected proposal: pi did not append the drafts.
+		const rejected = setup();
+		await start(rejected);
+		await request(rejected);
+		await turnEnd(rejected, []);
+		await settled(rejected);
+		expect(rejected.notes).toEqual([]);
+		expect(rejected.state.prune).toMatchObject({ items: 0, chars: 0 });
+
+		// No UI: no line, but the counts change. The line can also come at the start of the next request.
+		const quiet = setup();
+		quiet.ctx.hasUI = false;
+		await start(quiet);
+		await request(quiet);
+		applyDrafts(quiet.sm, (await turnEnd(quiet, [])).entries);
+		await request(quiet);
+		expect(quiet.notes).toEqual([]);
+		expect(quiet.state.prune).toMatchObject({ items: 1, chars: 4000 });
+	});
+
+	test("an error gives no change and one SC_PRUNE_FAILED warning with 2 package frames", async () => {
+		const env = setup();
+		await start(env);
+		const broken = {
+			...env.ctx,
+			sessionManager: wrap(env.sm, {
+				buildSessionProjection: () => {
+					throw new Error("projection broke");
+				},
+			}),
+		};
+		expect((await request(env, broken)).result).toBeUndefined();
+		expect(env.warnings.length).toBe(1);
+		const [key, text] = env.warnings[0];
+		expect(key).toBe("prune");
+		expect(text).toMatch(/^smart-compaction: a prune failed: .+ \(at lib\/prune\.ts:\d+, lib\/prune\.ts:\d+\)\.\n.+\(SC_PRUNE_FAILED\)$/s);
+		expect(text).toContain("a prune failed: projection broke (at ");
+		expect(text.endsWith(`${CODES.SC_PRUNE_FAILED.fix} (SC_PRUNE_FAILED)`)).toBe(true);
+		expect((await request(env, broken)).result).toBeUndefined();
+		expect(env.warnings.length).toBe(1);
+
+		// An error in turn_end: no result. The drafts of the other handlers stay in event.entries.
+		const late = setup();
+		await start(late);
+		await request(late);
+		const noBranch = {
+			...late.ctx,
+			sessionManager: wrap(late.sm, {
+				getBranch: () => {
+					throw new Error("branch broke");
+				},
+			}),
+		};
+		const noteDraft = { type: "custom_message", customType: "smart-compaction:context", content: "note", display: false };
+		const event = { type: "turn_end", entries: [noteDraft], outcome: "completed" };
+		expect(await late.pi.emit("turn_end", event, noBranch)).toBeUndefined();
+		expect(event.entries).toEqual([noteDraft]);
+		expect(late.warnings.map(([warning]) => warning)).toEqual(["prune"]);
+	});
+
+	test("on mode registers recall_output at load", () => {
+		const env = setup();
+		expect(env.pi.tools[RECALL_TOOL]).toBeDefined();
+		expect(Object.keys(env.pi.handlers).sort()).toEqual(
+			["agent_settled", "before_provider_request", "context_with_system", "model_select", "session_compact", "session_start", "session_tree", "turn_end"].sort(),
+		);
+	});
+
+	test("recall_output accepts the ids of an applied pending selection", async () => {
+		const env = setup();
+		await start(env);
+		await request(env);
+		const result = await env.pi.tools[RECALL_TOOL].execute("c", { id: env.t1 }, undefined, undefined, env.ctx);
+		expect(result.content[0].text.length).toBe(4000);
 	});
 });
