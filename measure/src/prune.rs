@@ -25,7 +25,7 @@ pub struct Window {
     pub key: String,
     /// The first arm record of the window (file order). None when the window has no arm record.
     pub arm: Option<ArmRec>,
-    /// The record indexes of the requests (assistant messages with a usage), in file order.
+    /// The record indexes of the requests (good requests, see `is_request`), in file order.
     pub requests: Vec<usize>,
     /// The time of the first entry of the window (file order).
     pub first_time: Option<String>,
@@ -80,9 +80,11 @@ pub fn parents(recs: &[Rec]) -> Vec<Option<usize>> {
     out
 }
 
-/// The request of a record: an assistant message with a usage.
+/// True when the record is a request of the report. The report uses one rule for all requests: the window lists, the causes,
+/// the last touch and the prune requests. The rule is `Rec::is_good_request`, the rule of the compaction table. Thus a failed
+/// attempt (stop reason "error" or "aborted") or a usage of 0 tokens is not a request, and it is not a touch of the cache.
 fn is_request(rec: &Rec) -> bool {
-    rec.is_assistant() && rec.usage.is_some()
+    rec.is_good_request()
 }
 
 /// True for a `cache_warm` usage entry of pi.
@@ -180,13 +182,16 @@ pub fn iso_ms(time: &str) -> Option<f64> {
 }
 
 /// The time of the last touch of the cache before a record, on its ancestor path: the `message.timestamp` of the nearest
-/// request, or the time of a nearer `cache_warm` usage entry. None when the path has no touch with a time.
+/// request, or the time of a nearer `cache_warm` usage entry. When the nearest request has no `message.timestamp`, use its
+/// entry `timestamp`. None when the path has no touch with a time.
 fn last_touch(recs: &[Rec], parents: &[Option<usize>], index: usize) -> Option<f64> {
     let mut at = parents[index];
     while let Some(i) = at {
         let rec = &recs[i];
         if is_request(rec) {
-            return rec.message_time_ms;
+            return rec
+                .message_time_ms
+                .or_else(|| rec.timestamp.as_deref().and_then(iso_ms));
         }
         if is_warm_ping(rec) {
             if let Some(ms) = rec.timestamp.as_deref().and_then(iso_ms) {
@@ -475,6 +480,121 @@ mod tests {
             message_time_ms: Some(seconds * 1000.0),
             ..rec(id, parent)
         }
+    }
+
+    /// A failed attempt: an assistant message with a usage of 5 tokens and the stop reason `reason`.
+    fn failed(id: &str, parent: Option<&str>, seconds: f64, reason: &str) -> Rec {
+        Rec {
+            stop_reason: Some(reason.to_owned()),
+            ..request(id, parent, seconds, usage(0.0, 0.0).with_total(5.0))
+        }
+    }
+
+    fn compaction(id: &str, parent: &str) -> Rec {
+        Rec {
+            entry_type: "compaction".to_owned(),
+            id: Some(id.to_owned()),
+            parent_id: Some(parent.to_owned()),
+            compaction: Some(crate::reader::CompactionRec::default()),
+            ..Rec::default()
+        }
+    }
+
+    trait WithTotal {
+        fn with_total(self, total: f64) -> Self;
+    }
+
+    impl WithTotal for Usage {
+        fn with_total(self, total: f64) -> Self {
+            Usage {
+                total_tokens: total,
+                ..self
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_after_a_compaction_does_not_hide_the_post_compaction_cause() {
+        let recs = vec![
+            request("a", None, 0.0, usage(0.0, 100.0)),
+            compaction("K", "a"),
+            failed("e", Some("K"), 10.0, "error"),
+            request("c", Some("e"), 20.0, usage(0.0, 100.0)),
+        ];
+        let p = parents(&recs);
+        let w = windows(&recs, 0);
+        assert_eq!(w[1].key, "K");
+        assert_eq!(cause(&recs, &p, &w[1], 3), Cause::PostCompaction);
+    }
+
+    #[test]
+    fn a_failed_attempt_is_not_a_touch_of_the_cache() {
+        // The case of the ruling: the final answer, an error attempt 10 s later, a cold request 600 s after the answer.
+        let recs = vec![
+            request("a", None, 0.0, usage(0.0, 100.0)),
+            failed("e", Some("a"), 10.0, "error"),
+            request("c", Some("e"), 600.0, usage(0.0, 100.0)),
+        ];
+        let p = parents(&recs);
+        assert_eq!(cause(&recs, &p, &windows(&recs, 0)[0], 2), Cause::Idle);
+        // An aborted attempt 300 s after the answer: 300 s to the cold request, but 600 s since the last good request.
+        let recs = vec![
+            request("a", None, 0.0, usage(0.0, 100.0)),
+            failed("e", Some("a"), 300.0, "aborted"),
+            request("c", Some("e"), 600.0, usage(0.0, 100.0)),
+        ];
+        let p = parents(&recs);
+        assert_eq!(cause(&recs, &p, &windows(&recs, 0)[0], 2), Cause::Idle);
+    }
+
+    #[test]
+    fn a_failed_attempt_or_an_empty_usage_is_not_a_request_of_the_window() {
+        let empty = Rec {
+            stop_reason: Some("stop".to_owned()),
+            ..request("z", Some("x"), 3.0, Usage::default())
+        };
+        let recs = vec![
+            request("a", None, 0.0, usage(0.0, 100.0)),
+            failed("e", Some("a"), 1.0, "error"),
+            failed("x", Some("e"), 2.0, "aborted"),
+            empty,
+            request("c", Some("z"), 4.0, usage(100.0, 0.0)),
+        ];
+        let w = windows(&recs, 0);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].requests, [0, 4]);
+        let r = report(&[SessionPrune::new(recs, 0, |_| true)]);
+        assert_eq!(r.rows[2].requests, 2);
+        assert_eq!(r.rows[2].mean_context, Some(110.0));
+    }
+
+    #[test]
+    fn the_prune_request_is_the_nearest_good_request() {
+        let prune = Rec {
+            entry_type: "custom".to_owned(),
+            prune: Some(crate::reader::PruneRec::default()),
+            ..rec("p", Some("e"))
+        };
+        let recs = vec![
+            request("a", None, 0.0, usage(0.0, 100.0)),
+            failed("e", Some("a"), 1.0, "error"),
+            prune,
+        ];
+        let s = SessionPrune::new(recs, 0, |_| true);
+        assert_eq!(s.events.len(), 1);
+        assert_eq!(s.events[0].request, Some(0));
+    }
+
+    #[test]
+    fn a_request_without_a_message_time_uses_its_entry_time_as_the_touch() {
+        let a = Rec {
+            message_time_ms: None,
+            timestamp: Some("1970-01-01T00:00:00.000Z".to_owned()),
+            ..request("a", None, 0.0, usage(0.0, 100.0))
+        };
+        let recs = vec![a, request("c", Some("a"), 600.0, usage(0.0, 100.0))];
+        let p = parents(&recs);
+        assert_eq!(cause(&recs, &p, &windows(&recs, 0)[0], 1), Cause::Idle);
     }
 
     #[test]

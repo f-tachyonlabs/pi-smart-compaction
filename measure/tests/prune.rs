@@ -261,7 +261,11 @@ fn wrong_cold_guesses_use_the_cache_write() {
 
 #[test]
 fn a_session_without_parent_ids_uses_the_file_order() {
-    let u = Usage::default();
+    // A request has a usage of more than 0 tokens (the good-request rule).
+    let u = Usage {
+        input: 10.0,
+        ..Usage::default()
+    };
     let compaction = Rec {
         entry_type: "compaction".to_owned(),
         id: Some("K".to_owned()),

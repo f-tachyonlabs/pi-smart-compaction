@@ -205,6 +205,14 @@ impl Rec {
     pub fn is_assistant(&self) -> bool {
         self.entry_type == "message" && self.role.as_deref() == Some("assistant")
     }
+
+    /// True for a good request: an assistant message with a usage of more than 0 tokens (`Usage::total`), and a stop reason
+    /// that is not "error" or "aborted". pi also writes a usage for a failed attempt. A failed attempt is not a good request.
+    pub fn is_good_request(&self) -> bool {
+        self.is_assistant()
+            && !matches!(self.stop_reason.as_deref(), Some("error" | "aborted"))
+            && self.usage.as_ref().is_some_and(|u| u.total() > 0.0)
+    }
 }
 
 /// A string field. A value of another type counts as missing.

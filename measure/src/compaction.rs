@@ -205,11 +205,8 @@ pub fn compaction_values(recs: &[Rec]) -> Vec<CompactionValues> {
 
         let after = recs[index + 1..next_index]
             .iter()
-            .filter(|r| {
-                r.is_assistant() && !matches!(r.stop_reason.as_deref(), Some("error" | "aborted"))
-            })
-            .filter_map(|r| r.usage.as_ref())
-            .find(|u| u.total() > 0.0)
+            .find(|r| r.is_good_request())
+            .and_then(|r| r.usage.as_ref())
             .map(|u| u.context());
 
         let start = previous_index.map_or(0, |i| i + 1);
