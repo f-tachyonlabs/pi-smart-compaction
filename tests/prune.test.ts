@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	ARM_TYPE,
@@ -264,21 +264,23 @@ describe("pure", () => {
 	});
 
 	test("packageFrames: the first 2 frames in lib/ or extensions/, relative", () => {
+		// Paths and file URLs of this platform (on Windows, a file URL needs a drive letter).
+		const pkg = resolve("/pkg");
 		const err = new Error("boom");
 		err.stack = [
 			"Error: boom",
-			"    at f (/pkg/tests/x.test.ts:1:1)",
-			"    at g (/pkg/lib/prune.ts:12:5)",
-			"    at h (file:///pkg/lib/trigger.ts:40:3)",
-			"    at i (/pkg/lib/a.ts:1:1)",
+			`    at f (${join(pkg, "tests", "x.test.ts")}:1:1)`,
+			`    at g (${join(pkg, "lib", "prune.ts")}:12:5)`,
+			`    at h (${pathToFileURL(join(pkg, "lib", "trigger.ts")).href}:40:3)`,
+			`    at i (${join(pkg, "lib", "a.ts")}:1:1)`,
 		].join("\n");
-		expect(packageFrames(err, "/pkg")).toEqual(["lib/prune.ts:12", "lib/trigger.ts:40"]);
-		expect(packageFrames(err, "/pkg", 3)).toEqual(["lib/prune.ts:12", "lib/trigger.ts:40", "lib/a.ts:1"]);
+		expect(packageFrames(err, pkg)).toEqual(["lib/prune.ts:12", "lib/trigger.ts:40"]);
+		expect(packageFrames(err, pkg, 3)).toEqual(["lib/prune.ts:12", "lib/trigger.ts:40", "lib/a.ts:1"]);
 		const ext = new Error("x");
-		ext.stack = "Error: x\n    at /pkg/extensions/index.ts:7:2\n    at /other/lib/a.ts:1:1";
-		expect(packageFrames(ext, "/pkg")).toEqual(["extensions/index.ts:7"]);
-		expect(packageFrames("not an error", "/pkg")).toEqual([]);
-		expect(packageFrames(undefined, "/pkg")).toEqual([]);
+		ext.stack = `Error: x\n    at ${join(pkg, "extensions", "index.ts")}:7:2\n    at ${resolve("/other/lib/a.ts")}:1:1`;
+		expect(packageFrames(ext, pkg)).toEqual(["extensions/index.ts:7"]);
+		expect(packageFrames("not an error", pkg)).toEqual([]);
+		expect(packageFrames(undefined, pkg)).toEqual([]);
 	});
 
 	test("pruneLine", () => {
