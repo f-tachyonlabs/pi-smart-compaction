@@ -241,7 +241,7 @@ none        0         0             -         $0.00           $0.00
 
 Cold requests: post-compaction 2 ($0.34), idle 1 ($0.18), other 1 ($0.15). Idle means more than 330 s since the last request or warm ping.
 Prunes: 1 records, 1 items, 3,000 characters (compaction 1, idle 0). Shadow: 1 records, 1 items.
-Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Wrong cold guesses: 0 of 2 prune requests (a cache write below 50% and a cache read of 50% or more of the context).
 Re-use: applied 1 of 1 items (100.0%), shadow 1 of 1 items (100.0%).
 Carried stubs: 1 windows start with 1 stubs from earlier windows (from on 1, from off 0).
 

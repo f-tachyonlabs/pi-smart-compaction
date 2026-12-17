@@ -151,10 +151,12 @@ pub fn windows(recs: &[Rec], session: usize) -> Vec<Window> {
     all.into_iter().filter(|w| !w.requests.is_empty()).collect()
 }
 
-/// True when the request is cold: its cache write is 50% of its context or more (D5). A request without context is not cold.
+/// True when the request is cold: its cache write is 50% of its context or more (D5), or its cache read is below 50% of
+/// its context. The second test covers providers that report no cache write (Venice, Gemini, Copilot): there a cold
+/// request is plain input, and a warm request reads almost the whole context. A request without context is not cold.
 pub fn is_cold(u: &Usage) -> bool {
     let context = u.context();
-    context > 0.0 && u.cache_write >= COLD_SHARE * context
+    context > 0.0 && (u.cache_write >= COLD_SHARE * context || u.cache_read < COLD_SHARE * context)
 }
 
 /// The days from 1970-01-01 to a date of the Gregorian calendar.
@@ -212,24 +214,31 @@ fn last_touch(recs: &[Rec], parents: &[Option<usize>], index: usize) -> Option<f
     None
 }
 
-/// The nearest request among the ancestors of a record, in the same window. None when the window has no such request.
+/// The request that carried the stubs of a record: the nearest request with a usage, unless the request before it on the
+/// path is a cold aborted one. An aborted request sends the stubbed prompt and pays its cache write; the retry after it is
+/// warm, and the record follows the retry. An older abort of the window stays out. None when the window has no request.
 fn request_ancestor(
     recs: &[Rec],
     parents: &[Option<usize>],
     window_of: &[usize],
     index: usize,
 ) -> Option<usize> {
+    let has_usage = |i: usize| recs[i].is_assistant() && recs[i].usage.as_ref().is_some_and(|u| u.total() > 0.0);
     let mut at = parents[index];
-    while let Some(i) = at {
-        if window_of[i] != window_of[index] {
-            return None;
-        }
-        if is_request(&recs[i]) {
-            return Some(i);
+    let mut nearest = None;
+    while let Some(i) = at.filter(|&i| window_of[i] == window_of[index]) {
+        if has_usage(i) {
+            let Some(first) = nearest else {
+                nearest = Some(i);
+                at = parents[i];
+                continue;
+            };
+            let carried = recs[i].stop_reason.as_deref() == Some("aborted") && recs[i].usage.as_ref().is_some_and(is_cold);
+            return Some(if carried { i } else { first });
         }
         at = parents[i];
     }
-    None
+    nearest
 }
 
 /// The cause of a cold request. Post-compaction: the request is in a window of a compaction, and no other request of the
@@ -372,7 +381,7 @@ pub struct PruneReport {
     pub cold: ColdRequests,
     pub prunes: Prunes,
     pub shadow: Shadow,
-    /// The prune requests (applied and shadow) with a cache write below 50% of the context (oracle O3).
+    /// The prune requests (applied and shadow) that are not cold: a wrong cold guess (oracle O3).
     pub wrong_guesses: usize,
     /// The different prune requests of the applied and shadow records.
     pub prune_requests: usize,
@@ -480,7 +489,7 @@ pub fn report(sessions: &[SessionPrune]) -> PruneReport {
         r.wrong_guesses += requests
             .iter()
             .filter_map(|&q| s.recs[q].usage.as_ref())
-            .filter(|u| u.cache_write < COLD_SHARE * u.context())
+            .filter(|u| !is_cold(u))
             .count();
     }
     for (row, context) in rows.iter_mut().zip(contexts) {
@@ -886,6 +895,9 @@ pub fn price_per_token(u: &Usage, first: bool) -> f64 {
     };
     if tokens > 0.0 {
         cost / tokens
+    } else if (first || is_cold(u)) && u.input > 0.0 {
+        // A provider that reports no cache write: the prompt paid the input price.
+        u.cost_input / u.input
     } else {
         0.0
     }
@@ -1267,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prune_request_is_the_nearest_good_request() {
+    fn the_prune_request_is_the_nearest_request_with_a_usage() {
         let prune = Rec {
             entry_type: "custom".to_owned(),
             prune: Some(crate::reader::PruneRec::default()),
@@ -1280,7 +1292,8 @@ mod tests {
         ];
         let s = SessionPrune::new(recs, 0, |_| true);
         assert_eq!(s.events.len(), 1);
-        assert_eq!(s.events[0].request, Some(0));
+        // The failed attempt sent the prompt too, so it is the prune request.
+        assert_eq!(s.events[0].request, Some(1));
     }
 
     #[test]
@@ -1299,7 +1312,9 @@ mod tests {
     fn a_request_is_cold_from_half_of_the_context() {
         assert!(is_cold(&usage(0.0, 10.0)));
         assert!(is_cold(&usage(490.0, 500.0)));
-        assert!(!is_cold(&usage(491.0, 499.0)));
+        // The read test: below half of the context, also with a write below half (a provider without cache write).
+        assert!(is_cold(&usage(491.0, 499.0)));
+        assert!(!is_cold(&usage(501.0, 489.0)));
         assert!(!is_cold(&Usage::default()));
     }
 

@@ -113,7 +113,7 @@ Each item of `compactionsDetail`:
 
 **Fork and clone files.** A fork or a clone copies the entries before the fork into a new session file, with the same ids. The report reads each file, so it counts these entries (requests, prune records, and windows) one time in each file.
 
-**Cold request (D5).** A request is cold when its cache write is 50% or more of its context (input + cache read + cache write). The tool cannot see the cache lifetime of each request, so the idle cause uses 330 s: the 5-minute cache plus the 30 s margin.
+**Cold request (D5).** A request is cold when its cache write is 50% or more of its context (input + cache read + cache write), or its cache read is below 50% of the context. The second test covers providers that report no cache write (Venice, Gemini, Copilot): there a cold request is plain input. The tool cannot see the cache lifetime of each request, so the idle cause uses 330 s: the 5-minute cache plus the 30 s margin.
 
 The lines of the report, in order:
 
@@ -123,7 +123,7 @@ The lines of the report, in order:
 | Window table | For each arm (`on`, `off`, `none`): windows, requests, mean context, request cost, and the cost of the warm pings (`cache_warm` entries). |
 | `Cold requests:` | The count and the cost of the cold requests by cause. Post-compaction: the first request after a compaction on its branch. Idle: more than 330 s since the last request or warm ping on its branch. Other: all other cold requests, for example the first request of a session. |
 | `Prunes:` | The applied prune records: records, items, characters, and the records of each trigger (`compaction`, `idle`). `Shadow:` the records that an `off` window wrote but did not apply. |
-| `Wrong cold guesses:` | The prune requests with a cache write below 50% of the context. The count uses the prune requests of the applied and the shadow records. The prune request is the nearest request before the prune record. Expected: 0. |
+| `Wrong cold guesses:` | The prune requests that are not cold (see "Cold request"). The count uses the prune requests of the applied and the shadow records. The prune request is the nearest request before the prune record; when the request before it on the path is a cold aborted request, that one counts, because it sent the stubs and paid the cache write. Expected: 0. |
 | `Re-use:` | The applied and shadow items that the model used again in the same window: a `recall_output` call with the id of the item, a `bash` call with the same command, or a `read` call of the same path. The count starts at the prune request, because the first answer can call a tool before pi writes the record. A shadow item counts one time in each window. |
 | `Carried stubs:` | The windows that start with stubs from an earlier window, and the arm of the window that wrote each stub. pi keeps the edits of the entries that a compaction keeps. |
 | Arm table | For the windows whose arm record has mode `test`: windows, requests, cost per request, mean context, requests per window, re-reads per 100 requests (see "Columns"), `recall_output` calls per 100 requests, and the lost warming. |

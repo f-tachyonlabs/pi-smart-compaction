@@ -51,6 +51,8 @@ pub struct Usage {
     pub cost_cache_read: f64,
     /// `cost.cacheWrite`.
     pub cost_cache_write: f64,
+    /// `cost.input`. The price of a cold request on a provider that reports no cache write.
+    pub cost_input: f64,
 }
 
 impl Usage {
@@ -291,6 +293,7 @@ fn usage_of(value: &Value) -> Usage {
         cost: num(value.get("cost").and_then(|c| c.get("total"))),
         cost_cache_read: num(value.get("cost").and_then(|c| c.get("cacheRead"))),
         cost_cache_write: num(value.get("cost").and_then(|c| c.get("cacheWrite"))),
+        cost_input: num(value.get("cost").and_then(|c| c.get("input"))),
     }
 }
 

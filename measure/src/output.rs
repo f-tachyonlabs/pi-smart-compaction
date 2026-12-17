@@ -242,7 +242,7 @@ pub fn prune_text(r: &PruneReport) -> String {
         thousands(r.shadow.items as u64),
     ));
     out.push_str(&format!(
-        "Wrong cold guesses: {} of {} prune requests (cache write below 50% of the context).\n",
+        "Wrong cold guesses: {} of {} prune requests (a cache write below 50% and a cache read of 50% or more of the context).\n",
         thousands(r.wrong_guesses as u64),
         thousands(r.prune_requests as u64),
     ));

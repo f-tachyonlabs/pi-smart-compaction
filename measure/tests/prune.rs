@@ -251,17 +251,80 @@ fn wrong_cold_guesses_use_the_cache_write() {
     // The fixture: both prune requests (a4, a9) write about 90% of the context.
     let r = fixture_report();
     assert_eq!((r.wrong_guesses, r.prune_requests), (0, 2));
-    // A prune request that reads 30% and writes 40% of the context: a wrong guess (oracle O3).
+    // A prune request that reads 60% and writes 30% of the context: a wrong guess (oracle O3). A read share of 50% or
+    // more, and a write share below 50%, is neither cold enough nor warm enough.
     let u = Usage {
-        input: 300.0,
-        cache_read: 300.0,
-        cache_write: 400.0,
+        input: 100.0,
+        cache_read: 600.0,
+        cache_write: 300.0,
         ..Usage::default()
     };
     let recs = vec![request("q", u), prune_record("p")];
     let r = report(&[SessionPrune::new(recs, 0, |_| true)]);
     assert_eq!((r.wrong_guesses, r.prune_requests), (1, 1));
     assert_eq!((r.prunes.records, r.prunes.idle), (1, 1));
+}
+
+#[test]
+fn wrong_cold_guesses_a_provider_that_reports_no_cache_write() {
+    // Venice and Gemini report the whole prompt as plain input when it is cold, and a cache read when it is warm. They
+    // report no cache write at all.
+    let cold = Usage {
+        input: 1_000.0,
+        ..Usage::default()
+    };
+    let recs = vec![request("q", cold), prune_record("p")];
+    let r = report(&[SessionPrune::new(recs, 0, |_| true)]);
+    assert_eq!((r.wrong_guesses, r.prune_requests), (0, 1));
+
+    let warm = Usage {
+        input: 10.0,
+        cache_read: 990.0,
+        ..Usage::default()
+    };
+    let recs = vec![request("q", warm), prune_record("p")];
+    let r = report(&[SessionPrune::new(recs, 0, |_| true)]);
+    assert_eq!((r.wrong_guesses, r.prune_requests), (1, 1));
+}
+
+#[test]
+fn wrong_cold_guesses_an_aborted_request_carries_the_stubs() {
+    // The aborted request sent the stubbed prompt and paid the cache write, so it is the prune request of the record.
+    // The warm retry after it is not.
+    let u = Usage {
+        input: 100.0,
+        cache_write: 900.0,
+        ..Usage::default()
+    };
+    let mut aborted = request("q", u);
+    aborted.stop_reason = Some("aborted".to_owned());
+    let retry = Usage {
+        input: 10.0,
+        cache_read: 990.0,
+        ..Usage::default()
+    };
+    let recs = vec![aborted, request("r", retry), prune_record("p")];
+    let r = report(&[SessionPrune::new(recs, 0, |_| true)]);
+    assert_eq!((r.wrong_guesses, r.prune_requests), (0, 1));
+}
+
+#[test]
+fn price_per_token_a_provider_without_cache_write_uses_the_input_price() {
+    let u = Usage {
+        input: 1_000.0,
+        cost_input: 0.001,
+        ..Usage::default()
+    };
+    // The cold request, and the first stubbed request (first): both pay the input price.
+    close(price_per_token(&u, true), 1e-6);
+    close(price_per_token(&u, false), 1e-6);
+    let warm = Usage {
+        input: 10.0,
+        cache_read: 990.0,
+        cost_cache_read: 0.000_099,
+        ..Usage::default()
+    };
+    close(price_per_token(&warm, false), 1e-7);
 }
 
 #[test]
@@ -304,7 +367,7 @@ none        0         0             -         $0.00           $0.00
 
 Cold requests: post-compaction 2 ($0.34), idle 1 ($0.18), other 1 ($0.15). Idle means more than 330 s since the last request or warm ping.
 Prunes: 1 records, 1 items, 3,000 characters (compaction 1, idle 0). Shadow: 1 records, 1 items.
-Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Wrong cold guesses: 0 of 2 prune requests (a cache write below 50% and a cache read of 50% or more of the context).
 ";
     assert!(text.starts_with(expected), "{text}");
     let json = prune_json(&fixture_report());
@@ -877,7 +940,7 @@ fn arm_rows_the_rereads_come_from_the_compaction_of_the_window() {
 fn the_text_has_the_reuse_carried_and_arm_lines_after_the_lines_of_task_8() {
     let text = prune_text(&fixture_report());
     let expected = "\
-Wrong cold guesses: 0 of 2 prune requests (cache write below 50% of the context).
+Wrong cold guesses: 0 of 2 prune requests (a cache write below 50% and a cache read of 50% or more of the context).
 Re-use: applied 1 of 1 items (100.0%), shadow 1 of 1 items (100.0%).
 Carried stubs: 1 windows start with 1 stubs from earlier windows (from on 1, from off 0).
 

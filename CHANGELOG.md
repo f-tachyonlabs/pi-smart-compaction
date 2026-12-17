@@ -2,6 +2,18 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
+## Unreleased
+
+### What changes for you
+
+- Nothing to do. `pi-compaction-measure --prune` gives a different "Wrong cold guesses" count.
+
+### Fixed
+
+- The wrong cold guesses of the prune report: a request also counts as cold when its cache read is below half of its context. Providers that report no cache write (Venice, Gemini, Copilot) reported every prune request as a wrong guess.
+- The prune request of a prune record: when the request before it on the path is a cold aborted request, that request counts. It sent the stubs and paid the cache write; the retry after it is warm.
+- The price of a cold request on a provider that reports no cache write: the report uses the input price now, not `0`.
+
 ## 0.2.0 (2026-12-08)
 
 ### What changes for you
