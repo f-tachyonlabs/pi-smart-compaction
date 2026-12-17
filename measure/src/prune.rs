@@ -223,7 +223,9 @@ fn request_ancestor(
     window_of: &[usize],
     index: usize,
 ) -> Option<usize> {
-    let has_usage = |i: usize| recs[i].is_assistant() && recs[i].usage.as_ref().is_some_and(|u| u.total() > 0.0);
+    let has_usage = |i: usize| {
+        recs[i].is_assistant() && recs[i].usage.as_ref().is_some_and(|u| u.total() > 0.0)
+    };
     let mut at = parents[index];
     let mut nearest = None;
     while let Some(i) = at.filter(|&i| window_of[i] == window_of[index]) {
@@ -233,7 +235,8 @@ fn request_ancestor(
                 at = parents[i];
                 continue;
             };
-            let carried = recs[i].stop_reason.as_deref() == Some("aborted") && recs[i].usage.as_ref().is_some_and(is_cold);
+            let carried = recs[i].stop_reason.as_deref() == Some("aborted")
+                && recs[i].usage.as_ref().is_some_and(is_cold);
             return Some(if carried { i } else { first });
         }
         at = parents[i];
