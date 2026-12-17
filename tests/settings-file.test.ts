@@ -258,7 +258,8 @@ describe("writeSettingsChecked", () => {
 		expect(r).toEqual({ backup: join(backups, "settings.json.20261203-090807.smart-compaction") });
 		expect(readFileSync(r.backup as string, "utf8")).toBe(old);
 		expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify({ packages: [], compaction: next, theme: "x" }, null, 2)}\n`);
-		expect(statSync(file).mode & 0o777).toBe(0o600);
+		// On Windows, chmod only toggles the read-only bit, so the mode reads 0666.
+		if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
 		expect(readdirSync(d).filter((f) => f.includes("tmp"))).toEqual([]);
 		expect(existsSync(`${file}.lock`)).toBe(false);
 	});

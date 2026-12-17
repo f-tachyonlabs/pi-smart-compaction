@@ -23,18 +23,17 @@ export function sourceLabel(info: SourceRef): string {
 
 /** True when the two paths name the same file. A link counts as its target. On win32, the case of the letters is not important. */
 export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
-	if (platform === "win32") {
-		// path.win32 also accepts "/" as a separator. The case of the letters is not important on Windows.
-		return win32.resolve(a).toLowerCase() === win32.resolve(b).toLowerCase();
-	}
+	// realpath also expands a link and a short 8.3 name of Windows. A path that the file system does not have keeps its
+	// resolved form, so that the comparison of two missing paths still works.
 	const real = (p: string) => {
 		try {
 			return realpathSync(p);
 		} catch {
-			return resolve(p);
+			return platform === "win32" ? win32.resolve(p) : resolve(p);
 		}
 	};
-	return real(a) === real(b);
+	// path.win32 also accepts "/" as a separator, and the case of the letters is not important on Windows.
+	return platform === "win32" ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b);
 }
 
 /**
