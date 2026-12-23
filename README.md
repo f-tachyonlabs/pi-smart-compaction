@@ -5,7 +5,7 @@ Better compaction for the [pi](https://github.com/earendil-works/pi) coding agen
 ## Quick start
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.1
 /reload
 /smart-compaction
 ```
@@ -57,7 +57,7 @@ The status after the install, for a model with a 1,000,000-token window (`/smart
 
 <!-- sample: status -->
 ```
-smart-compaction 0.2.0: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
+smart-compaction 0.2.1: on for anthropic/claude-opus-5-5 (plain summary, context notes, compact_context, cached summary, reasoning removal).
 Threshold: pi default, 983,617 tokens. Run /smart-compaction apply to opt in to the 60% threshold.
 Prune: off.
 ```
@@ -167,7 +167,7 @@ The package never prunes user messages, answers of the model, summaries, or cust
 1. Install this version:
 
    ```
-   pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
+   pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.1
    ```
 
 2. Add `"prune": "on"` to `<agent dir>/smart-compaction.json`. Or set the variable `PI_SMART_COMPACTION_PRUNE=on`.
@@ -342,7 +342,7 @@ Limits of these numbers:
 Install it with Rust 1.85 or later:
 
 ```
-cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.2.0 --locked pi-compaction-measure
+cargo install --git https://github.com/f-tachyonlabs/pi-smart-compaction --tag v0.2.1 --locked pi-compaction-measure
 ```
 
 Or download a binary for Linux, macOS, or Windows from the [releases](https://github.com/f-tachyonlabs/pi-smart-compaction/releases). Each binary has a SHA-256 checksum file.
@@ -425,10 +425,10 @@ Do not install two packages that register the `compact_context` tool:
 
 ## Upgrade
 
-The install line has a version tag, for example `@v0.2.0`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
+The install line has a version tag, for example `@v0.2.1`. pi does not move a tag, so `pi update` does not install a new version. To upgrade, install again with the new tag:
 
 ```
-pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.0
+pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.1
 ```
 
 pi replaces the old entry. Then run `/reload`. Before you upgrade, read "What changes for you" in [CHANGELOG.md](CHANGELOG.md). If you ran `apply` with 0.1.2 or earlier, or if the policy changed and you opted in, run this in pi:

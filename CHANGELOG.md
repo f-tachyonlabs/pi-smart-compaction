@@ -2,12 +2,19 @@
 
 Each entry starts with "What changes for you": the steps that you must do after an upgrade, and the changes in behavior.
 
-## Unreleased
+## 0.2.1 (2026-12-23)
 
 ### What changes for you
 
+- Install the new tag, then run `/reload`. pi replaces the old entry:
+
+  ```
+  pi install git:github.com/f-tachyonlabs/pi-smart-compaction@v0.2.1
+  ```
+
+- You do not need to run `apply` again: the policy did not change.
 - If you use `"prune": "test"`: compare the arms again, only with the windows after the upgrade: `pi-compaction-measure --prune --since <the day after the upgrade>`. Before, the first window of each session was always `off`, so the arm check compared different types of windows. A window that already has an arm keeps it.
-- Else, nothing to do. `pi-compaction-measure --prune` gives a different "Wrong cold guesses" count.
+- If you use `pi-compaction-measure`, install it again (see `docs/measure.md`). `--prune` gives a different "Wrong cold guesses" count, and `--replay` is new.
 
 ### Added
 
@@ -19,6 +26,7 @@ Each entry starts with "What changes for you": the steps that you must do after 
 - The wrong cold guesses of the prune report: a request also counts as cold when its cache read is below half of its context. Providers that report no cache write (Venice, Gemini, Copilot) reported every prune request as a wrong guess.
 - The prune request of a prune record: when the request before it on the path is a cold aborted request, that request counts. It sent the stubs and paid the cache write; the retry after it is warm.
 - The price of a cold request on a provider that reports no cache write: the report uses the input price now, not `0`.
+- Windows: the package does not go into passive mode when the path of its folder has a link or a short 8.3 name. Before, it took its own `compact_context` tool for the tool of another package.
 
 ## 0.2.0 (2026-12-08)
 
