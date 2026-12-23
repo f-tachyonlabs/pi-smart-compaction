@@ -7,4 +7,5 @@ pub mod groups;
 pub mod output;
 pub mod prune;
 pub mod reader;
+pub mod replay;
 pub mod session;

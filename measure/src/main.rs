@@ -13,9 +13,12 @@ use std::process::ExitCode;
 use clap::Parser;
 use pi_compaction_measure::compaction::{compaction_values, tool_call_values, CompactionValues};
 use pi_compaction_measure::groups::group_values;
-use pi_compaction_measure::output::{prune_json, prune_text, session_json, table};
+use pi_compaction_measure::output::{
+    prune_json, prune_text, replay_json, replay_text, session_json, table,
+};
 use pi_compaction_measure::prune::{report, SessionPrune};
 use pi_compaction_measure::reader::read_session;
+use pi_compaction_measure::replay::replay_report;
 use pi_compaction_measure::session::session_values;
 
 const NAME: &str = "pi-compaction-measure";
@@ -37,6 +40,10 @@ struct Args {
     /// the windows by the time of their first entry. With --json: one JSON object.
     #[arg(long)]
     prune: bool,
+    /// Give only the prune replay: what each prune timing would save on these sessions. --since and --until select the
+    /// windows as with --prune. With --json: one JSON object.
+    #[arg(long, conflicts_with = "prune")]
+    replay: bool,
     /// Session files, or folders to search for *.jsonl files. The default is PI_CODING_AGENT_SESSION_DIR, else the sessions
     /// folder of the pi agent directory (PI_CODING_AGENT_DIR, else ~/.pi/agent).
     paths: Vec<PathBuf>,
@@ -265,7 +272,7 @@ fn main() -> ExitCode {
                 "skipped {skipped} {lines} not valid JSON in {name}."
             ));
         }
-        if args.prune {
+        if args.prune || args.replay {
             let keep = |w: &pi_compaction_measure::prune::Window| {
                 in_range(
                     w.first_time.as_deref(),
@@ -303,6 +310,16 @@ fn main() -> ExitCode {
     if unread == files.len() {
         eprintln!("No session file could be read. Check the permissions of the files. (SC_MEASURE_NO_SESSIONS)");
         return ExitCode::from(2);
+    }
+    if args.replay {
+        let r = replay_report(&prunes);
+        // A closed stdout (for example "| head") is not an error.
+        let _ = if args.json {
+            writeln!(stdout, "{}", replay_json(&r))
+        } else {
+            write!(stdout, "{}", replay_text(&r))
+        };
+        return ExitCode::SUCCESS;
     }
     if args.prune {
         let r = report(&prunes);

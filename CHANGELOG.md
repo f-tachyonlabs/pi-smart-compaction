@@ -9,6 +9,10 @@ Each entry starts with "What changes for you": the steps that you must do after 
 - If you use `"prune": "test"`: compare the arms again, only with the windows after the upgrade: `pi-compaction-measure --prune --since <the day after the upgrade>`. Before, the first window of each session was always `off`, so the arm check compared different types of windows. A window that already has an arm keeps it.
 - Else, nothing to do. `pi-compaction-measure --prune` gives a different "Wrong cold guesses" count.
 
+### Added
+
+- `pi-compaction-measure --replay`: an estimate of what each prune timing would save on your recorded sessions: cold points only, cold points and a break-even rule on a warm cache, each old output at once, and the best schedule in hindsight. See "Prune replay" in `docs/measure.md`.
+
 ### Fixed
 
 - Test mode of the prune: the first window of a session gets `on` or `off`, each in about half of the sessions. Before, it always got `off`.

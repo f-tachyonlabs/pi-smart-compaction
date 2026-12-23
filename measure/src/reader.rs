@@ -53,6 +53,8 @@ pub struct Usage {
     pub cost_cache_write: f64,
     /// `cost.input`. The price of a cold request on a provider that reports no cache write.
     pub cost_input: f64,
+    /// The reasoning part of `output`.
+    pub reasoning: f64,
 }
 
 impl Usage {
@@ -95,6 +97,8 @@ pub struct ToolResult {
     pub text_len: usize,
     /// The text of the result. Only for compact_context.
     pub text: Option<String>,
+    /// The result has an image block.
+    pub has_image: bool,
 }
 
 /// The values of a compaction entry.
@@ -178,6 +182,10 @@ pub struct Rec {
     pub role: Option<String>,
     /// The stop reason of an assistant message.
     pub stop_reason: Option<String>,
+    /// The provider, the API, and the model of an assistant message.
+    pub provider: Option<String>,
+    pub api: Option<String>,
+    pub model: Option<String>,
     /// The usage of an assistant message (present when the message has a usage), of a compaction, or of a usage entry.
     pub usage: Option<Usage>,
     /// The tool calls of an assistant message.
@@ -294,6 +302,7 @@ fn usage_of(value: &Value) -> Usage {
         cost_cache_read: num(value.get("cost").and_then(|c| c.get("cacheRead"))),
         cost_cache_write: num(value.get("cost").and_then(|c| c.get("cacheWrite"))),
         cost_input: num(value.get("cost").and_then(|c| c.get("input"))),
+        reasoning: num(value.get("reasoning")),
     }
 }
 
@@ -308,6 +317,15 @@ fn text_of(content: Option<&Value>) -> String {
             .collect(),
         _ => String::new(),
     }
+}
+
+/// True when a content list has an image block.
+fn has_image(content: Option<&Value>) -> bool {
+    content.and_then(Value::as_array).is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+    })
 }
 
 /// The tool calls of a content list.
@@ -515,6 +533,9 @@ fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
             match rec.role.as_deref() {
                 Some("assistant") => {
                     rec.stop_reason = string(message.get("stopReason"));
+                    rec.provider = string(message.get("provider"));
+                    rec.api = string(message.get("api"));
+                    rec.model = string(message.get("model"));
                     // A request is an assistant message with a usage that is not null.
                     rec.usage = message.get("usage").filter(|u| !u.is_null()).map(usage_of);
                     rec.tool_calls = tool_calls_of(message.get("content"));
@@ -538,6 +559,7 @@ fn rec_of(raw: RawEntry, compact_calls: &mut HashSet<String>) -> Rec {
                         is_error: truthy(message.get("isError")),
                         text_len: text.chars().count(),
                         text: compact.then_some(text),
+                        has_image: has_image(message.get("content")),
                     });
                 }
                 _ => {}

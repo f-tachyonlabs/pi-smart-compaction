@@ -92,7 +92,7 @@ pub fn parents(recs: &[Rec]) -> Vec<Option<usize>> {
 /// True when the record is a request of the report. The report uses one rule for all requests: the window lists, the causes,
 /// the last touch and the prune requests. The rule is `Rec::is_good_request`, the rule of the compaction table. Thus a failed
 /// attempt (stop reason "error" or "aborted") or a usage of 0 tokens is not a request, and it is not a touch of the cache.
-fn is_request(rec: &Rec) -> bool {
+pub(crate) fn is_request(rec: &Rec) -> bool {
     rec.is_good_request()
 }
 
@@ -195,7 +195,7 @@ pub fn iso_ms(time: &str) -> Option<f64> {
 /// The time of the last touch of the cache before a record, on its ancestor path: the `message.timestamp` of the nearest
 /// request, or the time of a nearer `cache_warm` usage entry. When the nearest request has no `message.timestamp`, use its
 /// entry `timestamp`. None when the path has no touch with a time.
-fn last_touch(recs: &[Rec], parents: &[Option<usize>], index: usize) -> Option<f64> {
+pub(crate) fn last_touch(recs: &[Rec], parents: &[Option<usize>], index: usize) -> Option<f64> {
     let mut at = parents[index];
     while let Some(i) = at {
         let rec = &recs[i];
@@ -577,7 +577,7 @@ fn descends_from(parents: &[Option<usize>], index: usize, anchor: usize) -> bool
 
 /// True when the call is a re-use of the item: a `recall_output` call with the entry id of the item, a `bash` call with the
 /// command of the original call, or a `read` call with the path of the original call.
-fn is_reuse(call: &ToolCall, entry_id: &str, original: Option<&ToolCall>) -> bool {
+pub(crate) fn is_reuse(call: &ToolCall, entry_id: &str, original: Option<&ToolCall>) -> bool {
     if call.name == RECALL_TOOL {
         return call.recall_id.as_deref() == Some(entry_id);
     }
@@ -1060,10 +1060,10 @@ fn split(check: Result<ArmCheck, NoArmCheck>) -> (Option<ArmCheck>, Option<NoArm
 }
 
 /// The splitmix64 generator.
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

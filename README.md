@@ -353,6 +353,7 @@ Use it:
 pi-compaction-measure                      # the sessions folder of pi
 pi-compaction-measure --since 2026-12-01   # only the compactions from this day
 pi-compaction-measure ~/old-sessions       # a folder or files
+pi-compaction-measure --replay             # estimate what each prune timing would save
 ```
 
 To share your results, open an issue with the [results template](https://github.com/f-tachyonlabs/pi-smart-compaction/issues/new?template=results.md). Paste the table only. Do not paste `--json` output, summaries, or file paths.

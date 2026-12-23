@@ -19,6 +19,7 @@ Or download the binary for your system from the [releases](https://github.com/f-
 ```
 pi-compaction-measure [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH...]
 pi-compaction-measure --prune [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH...]
+pi-compaction-measure --replay [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [PATH...]
 ```
 
 | Option | Effect |
@@ -28,6 +29,7 @@ pi-compaction-measure --prune [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
 | `--since YYYY-MM-DD` | Use only the compactions on this day or later (UTC). A date that the calendar does not have (for example `2026-02-30`) is a usage error, exit code 2. |
 | `--until YYYY-MM-DD` | Use only the compactions on this day or earlier (UTC). |
 | `--prune` | Show only the prune report (see "Prune report"), and no compaction table. `--since` and `--until` then select the windows by the time of their first entry. With `--json`: one JSON object. Without `--prune`, the output does not change. |
+| `--replay` | Show only the prune replay (see "Prune replay"). `--since`, `--until`, and `--json` work as with `--prune`. You cannot use it together with `--prune`. |
 | `--help`, `--version` | Show the help or the version. |
 
 Without a path, the tool reads `PI_CODING_AGENT_SESSION_DIR`. If that variable is not set, it reads the `sessions` folder of the pi agent folder (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). If the `settings.json` of the agent folder sets `sessionDir` to another folder, the tool gives a warning (`SC_MEASURE_SESSION_DIR`) with the command for that folder.
@@ -150,6 +152,35 @@ The lines of the report, in order:
 - The on rule: when the net saving is above 0 and the extra re-use is at most 15 points, set `prune` to `on`. Else, examine the numbers before you decide. If the arm check interval is fully above 0 (`on` costs more), examine the numbers before you decide.
 
 With `--json`, the prune report is one object with the keys `sessions`, `windows`, `coldRequests`, `prunes`, `shadow`, `wrongGuesses`, `reuse`, `carried`, `lostWarming`, `arms`, `saving`, `armCheck`, and `verdicts`. The values are the same as in the text. Costs are in dollars, rounded to 6 decimals. Shares, percentages and means are not rounded. `armCheck` is `null` when the check cannot run. Then `armCheckReason` gives the reason: `no test-mode windows` (no test-mode `on` window or no test-mode `off` window) or `the off windows have no request cost`. Else `armCheckReason` is `null`. `armCheck` has `withoutCarried`, and `withoutCarriedReason` with the same reasons when `withoutCarried` is `null`. `verdicts` is `null` without arm records. Else it has `extraReuse` (`below`, `above`, or `not enough data`), `extraReusePoints`, and `saving` (`above 0`, `not above 0`, or `not enough data`).
+
+## Prune replay
+
+`--replay` estimates what each prune timing would save on your recorded sessions. It needs no test mode and no paid request. It uses the windows, the requests, and the cold requests of the prune report.
+
+| Policy | When it prunes |
+|---|---|
+| `cold points` | After a compaction. Also after an idle gap of more than 330 s, when the provider is `anthropic` and the context has a summary or a custom message. This is the `prune` switch of the package: pi has no cache lifetime for the models of most other providers, so the package does not prune at their idle gaps. |
+| `cold points + break-even` | Also on a warm cache, when the cache reads of the old outputs reach the price of the rewrite. The rule is LazySweep ([arXiv 2612.28038](https://arxiv.org/abs/2612.28038)), with all old outputs in each prune, and only when the context has a summary or a custom message (in another context, an edit stops the idle cache warming of pi). The rule uses the size of the last request, not the size of the next one. The package does not have this rule. |
+| `each old output at once` | In the first request in which an output is old. |
+| `best in hindsight` | The best schedule of prunes that each take all old outputs, with knowledge of the whole window. |
+
+**Old output.** The default prune rules: more than 5 answers after the tool result, 2,200 characters or more, and no image. The replay does not read your `smart-compaction.json`.
+
+**Tokens.** The growth of the context between requests gives the tokens for each character, for each model. A model with fewer than 20 such steps uses 2.2 characters for each token. The result is sensitive to this value: on the sessions of the author, 10% more or fewer tokens changed the last line from +2.2% to +2.9% or +1.6%.
+
+**Saved.** The removed tokens times the price of each later request and warm ping of the window: the cache-read price, or the cache-write price for a cold request.
+
+**Rewrite.** The part of the cache read that the prune writes again, times the write price minus the read price. The model: after a prune, only the system prompt and the tools stay in the cache. Their size is the median cache read of the cold requests.
+
+**Re-use.** When a later call uses a pruned output again (as in the prune report), its tokens are paid again to the end of the window. This is a safety margin: the recorded cost already has a second call that the model made without a prune.
+
+**Left out.** Windows with arm `on`, and windows with placeholders: their requests are already smaller. The replay uses the path to the last request of each window.
+
+The last line compares break-even with the cold points only, in percent of the spend (requests, warm pings, and summaries), with a 95% interval from 2,000 bootstrap draws over the sessions.
+
+Limits: the replay does not change what the model does. It does not see an extra re-use that a placeholder causes, a later compaction because of the smaller context, or a cheaper summary. A subscription without costs in the session files gives no saving.
+
+With `--json`, the object has the keys `sessions`, `windows`, `leftOut`, `requests`, `spend`, `policies` (`policy`, `prunes`, `warmPrunes`, `items`, `saved`, `rewrite`, `reuse`, `net`, `share`), and `breakEven` (`percent`, `lo`, `hi`, or `null`).
 
 ## Exit codes
 

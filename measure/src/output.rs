@@ -10,6 +10,7 @@ use crate::prune::{
     ArmCheck, CauseCount, LostWarming, NoArmCheck, PruneReport, Reuse, Saving, DRAWS, IDLE_SECONDS,
     SEED,
 };
+use crate::replay::ReplayReport;
 use crate::session::SessionValues;
 
 /// The note under the table.
@@ -539,5 +540,82 @@ pub fn prune_json(r: &PruneReport) -> Value {
                 },
             })
         }),
+    })
+}
+
+/// The text of the prune replay.
+pub fn replay_text(r: &ReplayReport) -> String {
+    let mut out = format!(
+        "Prune replay: {} sessions, {} windows, {} requests, spend {}. Left out: {} windows with arm on or with placeholders.\n",
+        thousands(r.sessions as u64),
+        thousands(r.windows as u64),
+        thousands(r.requests as u64),
+        money(r.spend),
+        thousands(r.left_out as u64),
+    );
+    let Some(b) = &r.break_even else {
+        out.push_str(if r.windows == 0 {
+            "No window to replay.\n"
+        } else {
+            "These sessions have no cost, so the replay has nothing to compare.\n"
+        });
+        return out;
+    };
+    let head = [
+        "Policy", "Prunes", "Warm", "Items", "Saved", "Rewrite", "Re-use", "Net", "Share",
+    ];
+    let rows = r
+        .rows
+        .iter()
+        .map(|row| {
+            let o = &row.total;
+            vec![
+                row.policy.name().to_owned(),
+                thousands(o.sweeps as u64),
+                thousands(o.warm_sweeps as u64),
+                thousands(o.items as u64),
+                money(o.saved),
+                money(o.rewrite),
+                money(o.reuse),
+                money(o.net()),
+                format!("{:.1}%", 100.0 * o.net() / r.spend),
+            ]
+        })
+        .collect();
+    out.push('\n');
+    out.push_str(&columns(&head, rows));
+    out.push_str(&format!(
+        "\nBreak-even against cold points only: {:+.2}% of the spend, 95% interval [{:+.2}%, {:+.2}%].\n",
+        b.percent, b.lo, b.hi
+    ));
+    out.push_str(
+        "The replay is an estimate: it does not change what the model does after a prune.\n",
+    );
+    out
+}
+
+/// The JSON object of the prune replay, with the same values as the text.
+pub fn replay_json(r: &ReplayReport) -> Value {
+    json!({
+        "sessions": r.sessions,
+        "windows": r.windows,
+        "leftOut": r.left_out,
+        "requests": r.requests,
+        "spend": cost(r.spend),
+        "policies": r.rows.iter().map(|row| {
+            let o = &row.total;
+            json!({
+                "policy": row.policy.name(),
+                "prunes": o.sweeps,
+                "warmPrunes": o.warm_sweeps,
+                "items": o.items,
+                "saved": cost(o.saved),
+                "rewrite": cost(o.rewrite),
+                "reuse": cost(o.reuse),
+                "net": cost(o.net()),
+                "share": (r.spend > 0.0).then(|| o.net() / r.spend),
+            })
+        }).collect::<Vec<_>>(),
+        "breakEven": r.break_even.map(|b| json!({ "percent": b.percent, "lo": b.lo, "hi": b.hi })),
     })
 }
