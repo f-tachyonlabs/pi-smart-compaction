@@ -3,6 +3,7 @@
 // The pure part does not change a session and does not register handlers.
 // It also holds the recall_output tool, which gives the original output of a stub again,
 // and the runtime: the handlers that put the stubs into the requests and write the records and the edits.
+import { createHash } from "node:crypto";
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CODES, scText } from "./codes.ts";
@@ -143,13 +144,14 @@ export function selectItems(messages: any[], projection: { entries: any[] }, rul
 }
 
 /**
- * The arm of a window in test mode: FNV-1a 32-bit over the UTF-8 bytes of `${sessionId}\u0000${windowKey}`. An even
- * hash gives "on", an odd hash gives "off". The same window always gives the same arm, so no state is necessary.
+ * The arm of a window in test mode: SHA-256 over the UTF-8 bytes of `${sessionId}\u0000${windowKey}`. An even first byte
+ * gives "on", an odd first byte gives "off". The same window always gives the same arm, so no state is necessary.
+ * Do not use the low bit of a simple hash such as FNV-1a: it is only the parity of the input. The key of the first window
+ * is the session id, so the two equal texts cancel, and each first window gets the same arm.
  */
 export function armOf(sessionId: string, windowKey: string): "on" | "off" {
-	let hash = 0x811c9dc5;
-	for (const byte of new TextEncoder().encode(`${sessionId}\u0000${windowKey}`)) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
-	return (hash & 1) === 0 ? "on" : "off";
+	const hash = createHash("sha256").update(`${sessionId}\u0000${windowKey}`).digest();
+	return (hash[0] & 1) === 0 ? "on" : "off";
 }
 
 /** The prune facts of the active branch. */

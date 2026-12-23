@@ -182,13 +182,18 @@ describe("pure", () => {
 
 	test("armOf: the same window gives the same arm, and about half are on", () => {
 		expect(armOf("s", "w")).toBe(armOf("s", "w"));
-		let on = 0;
-		for (let i = 0; i < 1000; i++) if (armOf("s", `w${i}`) === "on") on++;
-		expect(on).toBeGreaterThanOrEqual(450);
-		expect(on).toBeLessThanOrEqual(550);
-		// Known FNV-1a 32-bit values: "\u0000" gives 0x050c5d1f (odd), "a\u0000" gives 0x2b24d044 (even).
-		expect(armOf("", "")).toBe("off");
-		expect(armOf("a", "")).toBe("on");
+		const share = (key: (i: number) => [string, string]) => Array.from({ length: 1000 }, (_, i) => armOf(...key(i))).filter((arm) => arm === "on").length;
+		for (const on of [
+			share((i) => ["s", `w${i}`]),
+			// The first window of a session: its key is the session id (branchFacts).
+			share((i) => [`s${i}`, `s${i}`]),
+		]) {
+			expect(on).toBeGreaterThanOrEqual(450);
+			expect(on).toBeLessThanOrEqual(550);
+		}
+		// Known SHA-256 values: `printf 's\0w' | shasum -a 256` starts with 58 (even), and `printf 's\0s'` with 1f (odd).
+		expect(armOf("s", "w")).toBe("on");
+		expect(armOf("s", "s")).toBe("off");
 	});
 
 	test("branchFacts: window, post-compaction flag, last touch, arm and applied records", () => {
@@ -453,7 +458,7 @@ describe("runtime", () => {
 		compaction?: boolean;
 		note?: boolean;
 		mode?: "on" | "test";
-		/** In test mode: the arm of the window. The setup selects the first session id s0…s99 with this arm. */
+		/** In test mode: the arm of the window. The setup selects the first session id s0…s99 with this arm. The key of a first window is the session id. */
 		arm?: "on" | "off";
 		rules?: any;
 		start?: boolean;
@@ -472,7 +477,8 @@ describe("runtime", () => {
 		const ctx: any = { sessionManager: sm, model: MODEL, hasUI: true, ui: { notify: (text: string, level: string) => notes.push([text, level]) } };
 		let sessionId: string | undefined;
 		if (opts.arm) {
-			sessionId = Array.from({ length: 100 }, (_, i) => `s${i}`).find((id) => armOf(id, compactionId as string) === opts.arm) as string;
+			sessionId = Array.from({ length: 100 }, (_, i) => `s${i}`).find((id) => armOf(id, compactionId ?? id) === opts.arm);
+			if (sessionId === undefined) throw new Error(`no session id has the arm ${opts.arm}`);
 			ctx.sessionManager = wrap(sm, { getSessionId: () => sessionId });
 		}
 		const pi = fakePi();
@@ -734,16 +740,16 @@ describe("runtime", () => {
 		expect(env.state.prune.coldPoints).toBe(1);
 	});
 
-	test("test mode, a window with no cold point: the arm record at turn_end sets the arm", async () => {
-		const env = setup({ mode: "test", arm: "on", compaction: false });
-		await start(env);
-		expect((await request(env)).result).toBeUndefined();
-		expect(env.state.prune).toMatchObject({ coldPoints: 0 });
-		expect(env.state.prune.arm).toBeUndefined();
-		const drafts = (await turnEnd(env, []))?.entries ?? [];
-		const record = drafts.find((draft: any) => draft.customType === ARM_TYPE);
-		expect(record?.data.arm).toMatch(/^(on|off)$/);
-		expect(env.state.prune.arm).toBe(record.data.arm);
+	test("test mode, the first window with no cold point: the arm record at turn_end sets the arm, on or off", async () => {
+		for (const arm of ["on", "off"] as const) {
+			const env = setup({ mode: "test", arm, compaction: false });
+			await start(env);
+			expect((await request(env)).result).toBeUndefined();
+			expect(env.state.prune).toMatchObject({ coldPoints: 0 });
+			expect(env.state.prune.arm).toBeUndefined();
+			expect(await turnEnd(env, [])).toEqual({ entries: [armDraft(arm, "test")] });
+			expect(env.state.prune.arm).toBe(arm);
+		}
 	});
 
 	test("test mode, a fork or clone: the window keeps the arm of its copied arm record", async () => {
